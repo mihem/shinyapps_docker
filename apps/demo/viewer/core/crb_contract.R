@@ -1,6 +1,64 @@
 ## The CRB reading contract shared by the package (readCerebro,
-## createShinyApp) and the Viewer runtime. Pure functions only: the package
+## createShinyApp) and the Viewer runtime. No session state: the package
 ## loads this file into its own environment, the Viewer once per process.
+
+## A persistent checksum must not use rlang::hash(): its object-hashing format
+## changed in rlang 1.3.0. Hash a specified byte stream instead: in canonical
+## order, each UTF-8 name followed by one zero byte, including the last name.
+## R strings cannot contain embedded NUL, so boundaries are unambiguous.
+## writeBin(useBytes = TRUE) writes exactly those C-style strings in native
+## code without translating to the session encoding, even in an ASCII locale.
+## Unlike serialize(), this adds no object/R-version/encoding headers.
+## Unlike the cell-set fingerprint, this must NEVER sort the names. XXH3-128
+## (seed 0) is selected explicitly, never digest's object-serialization default.
+## digest is optional acceleration, not an additional Import. Without it the
+## existing rlang file hasher reads the same bytes, not an R object. Both paths
+## must produce identical checksums; .use_digest lets tests force the fallback.
+.runtimeCellNamesHash <- function(cells, .use_digest = TRUE) {
+  cells <- enc2utf8(as.character(cells))
+  if (anyNA(cells)) {
+    stop("Cell names must not contain missing values.", call. = FALSE)
+  }
+  value <- if (
+    isTRUE(.use_digest) &&
+      requireNamespace("digest", quietly = TRUE) &&
+      numeric_version(getNamespaceVersion("digest")) >= "0.6.39"
+  ) {
+    digest::digest(
+      writeBin(cells, raw(), useBytes = TRUE),
+      algo = "xxh3_128",
+      serialize = FALSE,
+      seed = 0L
+    )
+  } else {
+    path <- tempfile("cerebro-cell-order-")
+    on.exit(unlink(path), add = TRUE)
+    connection <- file(path, "wb")
+    tryCatch(
+      writeBin(cells, connection, useBytes = TRUE),
+      finally = close(connection)
+    )
+    unname(rlang::hash_file(path))
+  }
+  paste0("xxh3-128-cell-order-v1:", value)
+}
+
+.runtimeCellNamesMatch <- function(cells, expected) {
+  if (!startsWith(expected, "xxh3-128-cell-order-v1:") || anyNA(cells)) {
+    return(FALSE)
+  }
+  identical(.runtimeCellNamesHash(cells), expected)
+}
+
+.runtimeCheckCellNames <- function(cells, schema, crb_path) {
+  if (!.runtimeCellNamesMatch(cells, schema$cell_names_hash)) {
+    stop(errorCondition(
+      paste0("The H5 cell names do not match CRB '", basename(crb_path), "'."),
+      class = "cerebro_cell_names_mismatch"
+    ))
+  }
+  invisible(cells)
+}
 
 ## Expression backend types a CRB may declare; the one list for the package and
 ## the Viewer.
@@ -50,12 +108,17 @@
 }
 
 ## Thin-CRB schema versions the readers open: 3 keeps the cell names once, in
-## the H5 file; 4 also stores repertoire barcodes by cell index
-## (`cell_indexed` names which fields). A release that reads only 3 refuses 4.
-.runtimeThinSchemaVersions <- c(3L, 4L)
-.runtimeCellIndexedFields <- "immune_repertoire"
+## the H5 file; 4 also stores repertoire barcodes and the row names of
+## trajectories and spatial coordinates by cell index (`cell_indexed` names
+## which fields). A release that reads only 3 refuses 4, and one that does not
+## know a field named there refuses the file. Version 5 uses a tagged, portable
+## ordered-name checksum and records cell_indexed even when it is empty.
+## Ordinary readers open only 5; the explicit converter can inspect 3/4.
+.runtimeThinSchemaVersions <- 5L
+.runtimeConvertibleThinSchemaVersions <- c(3L, 4L, 5L)
+.runtimeCellIndexedFields <- c("immune_repertoire", "trajectories", "spatial")
 
-.readRuntimeCrbSchema <- function(obj, crb_path) {
+.readRuntimeCrbSchema <- function(obj, crb_path, allow_legacy = FALSE) {
   field <- "crb_schema"
   if (!is.environment(obj) || !exists(field, envir = obj, inherits = FALSE)) {
     return(NULL)
@@ -84,7 +147,12 @@
     "cell_names_hash",
     "projection_rownames",
     "n_cells",
-    if (is.list(schema) && identical(schema$version, 4L)) "cell_indexed"
+    if (
+      is.list(schema) &&
+        isTRUE(schema$version %in% c(4L, 5L))
+    ) {
+      "cell_indexed"
+    }
   )
   indexed <- if (is.list(schema)) schema$cell_indexed
   valid <- is.list(schema) &&
@@ -95,16 +163,28 @@
     setequal(schema_names, expected_names) &&
     is.integer(schema$version) &&
     length(schema$version) == 1L &&
-    schema$version %in% .runtimeThinSchemaVersions &&
-    (is.null(indexed) ||
+    schema$version %in%
+      (if (isTRUE(allow_legacy)) {
+        .runtimeConvertibleThinSchemaVersions
+      } else {
+        .runtimeThinSchemaVersions
+      }) &&
+    ((identical(schema$version, 3L) && is.null(indexed)) ||
       (is.character(indexed) &&
-        length(indexed) > 0L &&
+        (length(indexed) > 0L || identical(schema$version, 5L)) &&
         !anyDuplicated(indexed) &&
         all(indexed %in% .runtimeCellIndexedFields))) &&
     is.character(schema$cell_names_hash) &&
     length(schema$cell_names_hash) == 1L &&
     !is.na(schema$cell_names_hash) &&
-    grepl("^[[:xdigit:]]{32}$", schema$cell_names_hash) &&
+    grepl(
+      if (identical(schema$version, 5L)) {
+        "^xxh3-128-cell-order-v1:[[:xdigit:]]{32}$"
+      } else {
+        "^[[:xdigit:]]{32}$"
+      },
+      schema$cell_names_hash
+    ) &&
     is.character(schema$projection_rownames) &&
     !anyNA(schema$projection_rownames) &&
     !any(!nzchar(schema$projection_rownames)) &&
@@ -141,6 +221,14 @@
     return(if (is_stored("expression_backend")) no_backend)
   }
   schema <- stored("crb_schema")
+  if (
+    is.list(schema) &&
+      is.integer(schema$version) &&
+      length(schema$version) == 1L &&
+      schema$version %in% c(3L, 4L)
+  ) {
+    return("its cell-name checksum predates the portable format")
+  }
   if (
     is.list(schema) &&
       !(is.integer(schema$version) &&
@@ -335,4 +423,137 @@
     return(list(type = "embedded", mode = "embedded", location = NULL))
   }
   list(type = backend$type, mode = "bundled", location = backend$location)
+}
+
+## Group levels in natural order: numbers compare as numbers, so "Cluster 2"
+## comes before "Cluster 10" and "res_0.25" before "res_0.5". A number is a
+## run of digits with an optional decimal part. In the sort key its whole part
+## is padded with leading zeros and its decimal part with trailing zeros to a
+## common width, and the point is dropped, so the key compares digit by digit.
+## Equal keys ("01", "1"; "1", "1.0") fall back to the plain order. Missing
+## values come last.
+.runtimeNaturalOrder <- function(x) {
+  x <- as.character(x)
+  key <- x
+  known <- !is.na(x)
+  numbers <- gregexpr("[0-9]+(\\.[0-9]+)?", x[known])
+  runs <- regmatches(x[known], numbers)
+  all_runs <- unlist(runs, use.names = FALSE)
+  if (length(all_runs)) {
+    whole_part <- function(run) sub("\\..*$", "", run)
+    decimal_part <- function(run) substring(run, nchar(whole_part(run)) + 2L)
+    width <- max(nchar(whole_part(all_runs)))
+    places <- max(nchar(decimal_part(all_runs)))
+    padded <- x[known]
+    regmatches(padded, numbers) <- lapply(runs, function(run) {
+      whole <- whole_part(run)
+      decimal <- decimal_part(run)
+      paste0(
+        strrep("0", width - nchar(whole)),
+        whole,
+        decimal,
+        strrep("0", places - nchar(decimal))
+      )
+    })
+    key[known] <- padded
+  }
+  order(key, x)
+}
+
+.runtimeNaturalSort <- function(x) {
+  x <- as.character(x)
+  x[.runtimeNaturalOrder(x)]
+}
+
+## The levels of a group in natural order, when they are in the plain sorted
+## order that CRBs written before 8.4.9 stored for character columns (a
+## trailing "N/A" level stays last). Any other order was chosen and is kept.
+.runtimeNaturalLevels <- function(levels) {
+  levels <- as.character(levels)
+  n <- length(levels)
+  if (n < 2L || anyNA(levels)) {
+    return(levels)
+  }
+  missing <- identical(levels[[n]], "N/A")
+  body <- if (missing) levels[-n] else levels
+  if (
+    !identical(body, sort(body)) &&
+      !identical(body, sort(body, method = "radix"))
+  ) {
+    return(levels)
+  }
+  c(.runtimeNaturalSort(body), if (missing) "N/A")
+}
+
+## ---- Sidecar readers (shared by package and standalone exported Apps) ---- ##
+## A thin CRB keeps its immune repertoire and spatial molecules in sidecar files
+## beside it (qs2 or RDS), checked against the MD5 recorded in the descriptor.
+## Exported standalone Apps run without CerebroNexus installed, so these readers
+## live here and use base R, tools and qs2 only.
+
+## The object in `path` after checking that it exists and has the MD5 `md5`:
+## a qs2 file by its magic number, an RDS file otherwise. `missing` and
+## `mismatch` are the error messages.
+.readSidecarFile <- function(path, md5, missing, mismatch) {
+  if (!file.exists(path) || dir.exists(path)) {
+    stop(missing, call. = FALSE)
+  }
+  if (!identical(unname(tools::md5sum(path)), md5)) {
+    stop(mismatch, call. = FALSE)
+  }
+  connection <- file(path, open = "rb")
+  magic <- readBin(connection, "raw", n = 4L)
+  close(connection)
+  if (identical(magic, as.raw(c(0x0b, 0x0e, 0x0a, 0xc1)))) {
+    qs2::qs_read(path)
+  } else {
+    readRDS(path)
+  }
+}
+
+## The repertoire (a list of samples) of the sidecar `path`, with its cell
+## indices as they are stored (integers into the `n_cells` cells of the data
+## set, for a sample whose "cerebro_cell_index_column" names its barcode
+## column), each checked: one per row, none missing or out of range.
+.readRepertoireSidecar <- function(path, md5, n_cells) {
+  repertoire <- .readSidecarFile(
+    path,
+    md5,
+    "The immune repertoire sidecar is missing.",
+    "The immune repertoire sidecar checksum does not match."
+  )
+  if (!is.list(repertoire)) {
+    stop("The immune repertoire sidecar is invalid.", call. = FALSE)
+  }
+  for (sample in repertoire) {
+    column <- attr(sample, "cerebro_cell_index_column", exact = TRUE)
+    if (is.null(column)) {
+      next
+    }
+    index <- sample[[column]]
+    if (
+      !identical(column, "barcode") ||
+        !is.integer(index) ||
+        length(index) != NROW(sample) ||
+        anyNA(index) ||
+        any(index < 1L | index > n_cells)
+    ) {
+      stop(
+        "The thin CRB stores an invalid repertoire cell index.",
+        call. = FALSE
+      )
+    }
+  }
+  repertoire
+}
+
+## .readRepertoireSidecar() as a function that needs nothing of this namespace,
+## for another R process (its environment holds .readSidecarFile() only).
+.readRepertoireSidecarFunction <- function() {
+  scope <- new.env(parent = baseenv())
+  scope$.readSidecarFile <- .readSidecarFile
+  environment(scope$.readSidecarFile) <- scope
+  reader <- .readRepertoireSidecar
+  environment(reader) <- scope
+  reader
 }

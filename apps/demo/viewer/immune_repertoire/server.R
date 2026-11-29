@@ -13,9 +13,19 @@
 ## cascade — so startup stays cheap. The real load happens lazily on the first
 ## scRepertoire::fn() call, i.e. the first scRepertoire-backed plot; self-made
 ## IR plots (Clone Sharing) and the default Clonal UMAP never
-## trigger it.
+## trigger it. ggplot2 and shinycssloaders are suggested packages the page also
+## draws with, so they are part of the same check.
+IR_PACKAGES <- c("scRepertoire", "ggplot2", "shinycssloaders")
+ir_missing_packages <- function() {
+  installed <- vapply(
+    IR_PACKAGES,
+    function(package) nzchar(system.file(package = package)),
+    logical(1)
+  )
+  IR_PACKAGES[!installed]
+}
 has_scRepertoire <- function() {
-  nzchar(system.file(package = "scRepertoire"))
+  length(ir_missing_packages()) == 0L
 }
 
 ## ---- Lazy-load boundary ------------------------------------------------ ##
@@ -60,14 +70,29 @@ req_scRepertoire <- function() {
 ## a silent blank panel we show an explicit prompt telling the user how to
 ## reinstall it. Shown in both the settings and visualizations boxes.
 ir_scRepertoire_missing_ui <- function() {
+  missing <- ir_missing_packages()
+  bioc <- intersect(missing, "scRepertoire")
+  cran <- setdiff(missing, bioc)
   div(
     class = "alert alert-warning",
-    tags$b("scRepertoire is required for immune repertoire analysis."),
+    tags$b(
+      paste(missing, collapse = ", "),
+      if (length(missing) == 1L) "is" else "are",
+      "required for immune repertoire analysis."
+    ),
     tags$br(),
-    "Please install it to use the TCR/BCR features:",
-    tags$pre(
-      "BiocManager::install(\"scRepertoire\")"
-    )
+    "Please install to use the TCR/BCR features:",
+    tags$pre(paste(
+      c(
+        if (length(bioc)) {
+          paste0("BiocManager::install(", deparse(bioc), ")")
+        },
+        if (length(cran)) {
+          paste0("install.packages(", paste(deparse(cran), collapse = ""), ")")
+        }
+      ),
+      collapse = "\n"
+    ))
   )
 }
 
@@ -203,48 +228,42 @@ bcr_isotype_counts <- function(encoded, groups, group_col = "sample") {
 
 
 ## ---- BCR-specific: isotype distribution plot ---------------------------- ##
+## The heavy-chain isotypes in class-switch order, and their colours named per
+## isotype ("NA": any other isotype), so the mapping is stable across plots: the
+## isotype bars (ir_isotype_chart(), visualizations.R) and bcr_isotype_plot()
+## (help.R) both draw with these. Low-saturation palette (was high-saturation
+## Set1), the family used app-wide via cerebro_group_colors().
+IR_ISOTYPES <- c(
+  "IGHM",
+  "IGHD",
+  "IGHG1",
+  "IGHG2",
+  "IGHG3",
+  "IGHG4",
+  "IGHA1",
+  "IGHA2",
+  "IGHE"
+)
+ir_isotype_colors <- function() {
+  c(
+    stats::setNames(cerebro_group_colors(length(IR_ISOTYPES)), IR_ISOTYPES),
+    "NA" = "#cccccc"
+  )
+}
+
 bcr_isotype_plot <- function(encoded, groups, group_col = "sample") {
   iso <- bcr_isotype_counts(encoded, groups, group_col)
   if (is.null(iso)) {
     return(NULL)
   }
 
-  iso$isotype <- factor(
-    iso$isotype,
-    levels = c(
-      "IGHM",
-      "IGHD",
-      "IGHG1",
-      "IGHG2",
-      "IGHG3",
-      "IGHG4",
-      "IGHA1",
-      "IGHA2",
-      "IGHE"
-    )
-  )
+  iso$isotype <- factor(iso$isotype, levels = IR_ISOTYPES)
   iso[[group_col]] <- factor(
     iso[[group_col]],
     levels = unique(iso[[group_col]])
   )
 
-  ## Low-saturation isotype palette (was high-saturation Set1). Same low-sat
-  ## family used app-wide via cerebro_group_colors(); named per isotype so the
-  ## mapping is stable across plots.
-  pal <- setNames(
-    cerebro_group_colors(9),
-    c(
-      "IGHM",
-      "IGHD",
-      "IGHG1",
-      "IGHG2",
-      "IGHG3",
-      "IGHG4",
-      "IGHA1",
-      "IGHA2",
-      "IGHE"
-    )
-  )
+  pal <- ir_isotype_colors()
 
   ggplot2::ggplot(
     iso,
@@ -252,8 +271,8 @@ bcr_isotype_plot <- function(encoded, groups, group_col = "sample") {
   ) +
     ggplot2::geom_col(position = "fill", colour = "white", linewidth = 0.1) +
     ggplot2::scale_fill_manual(
-      values = pal,
-      na.value = "grey80",
+      values = pal[IR_ISOTYPES],
+      na.value = pal[["NA"]],
       name = "Isotype",
       drop = FALSE
     ) +
@@ -353,6 +372,7 @@ ir_bindCache <- function(x, ..., cache = "app") {
 for (module_file in c(
   "param_spec.R",
   "encode.R",
+  "encoding_cache.R",
   "data.R",
   "settings.R",
   "tabs.R",

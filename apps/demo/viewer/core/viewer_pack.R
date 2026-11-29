@@ -1,5 +1,18 @@
 VIEWER_PACK_SCHEMA_VERSION <- 1L
 
+## A helper of core/runtime_shared.R: the copy the Viewer loaded beside this
+## file, else the package's (this file sourced alone, as in a background
+## process), else NULL.
+viewerRuntimeShared <- function(name) {
+  if (exists(name, mode = "function")) {
+    return(get(name, mode = "function"))
+  }
+  if (requireNamespace("CerebroNexus", quietly = TRUE)) {
+    return(utils::getFromNamespace(name, "CerebroNexus"))
+  }
+  NULL
+}
+
 ## TRUE for an open Viewer Pack whose rows are the canonical cell order.
 viewerPackCanonical <- function(pack) {
   is.list(pack) && isTRUE(pack$canonical_order)
@@ -10,13 +23,21 @@ viewerPackCellOrderFingerprint <- function(cells) {
   if (anyNA(cells) || any(!nzchar(cells)) || anyDuplicated(cells)) {
     return(NA_character_)
   }
-  path <- tempfile("viewer-pack-cell-order-")
-  on.exit(unlink(path), add = TRUE)
-  writeBin(
-    charToRaw(paste0(nchar(cells, type = "bytes"), ":", cells, collapse = "")),
-    path
-  )
-  paste0("md5-cell-order-v1:", unname(tools::md5sum(path)))
+  raw_bytes <- charToRaw(paste0(
+    nchar(cells, type = "bytes"),
+    ":",
+    cells,
+    collapse = ""
+  ))
+  digest <- if ("bytes" %in% names(formals(tools::md5sum))) {
+    unname(tools::md5sum(bytes = raw_bytes))
+  } else {
+    path <- tempfile("viewer-pack-cell-order-")
+    on.exit(unlink(path), add = TRUE)
+    writeBin(raw_bytes, path)
+    unname(tools::md5sum(path))
+  }
+  paste0("md5-cell-order-v1:", digest)
 }
 
 viewerPackOpen <- function(file) {
@@ -47,7 +68,7 @@ viewerPackOpen <- function(file) {
       !identical(manifest$schema_version, VIEWER_PACK_SCHEMA_VERSION) ||
       !identical(
         manifest$dataset_fingerprint,
-        paste0("md5-crb-v1:", unname(tools::md5sum(file)))
+        paste0("md5-crb-v1:", .viewerCrbMd5(file))
       )
   ) {
     return(NULL)
@@ -148,6 +169,35 @@ viewerPackOpenCached <- function(file, cache) {
     sep = "\r"
   )
 }
+## The md5 of a CRB, which names the data set its Viewer Pack was built from.
+## Hashing a large CRB takes about 0.7 s per 380 MB, and every start of the
+## Viewer did it before reading the data set: kept in the user cache by file
+## version, so a later start of the same file reads it back. A file replaced by
+## another of the same size and modification time (cp -p, rsync -a, an archive
+## unpacked) must not keep the old md5, or the Pack of the old data would be
+## taken for it: the version also has the status change time (which a copy
+## cannot set on Unix), and a stored md5 is used only while the first and last
+## MiB of the file still hash as they did (.viewerCrbSample()).
+.viewerCrbMd5 <- function(file) {
+  info <- suppressWarnings(file.info(file, extra_cols = FALSE))
+  if (is.na(info$size) || isTRUE(info$isdir)) {
+    return(unname(tools::md5sum(file)))
+  }
+  key <- .viewerFileVersionKey(normalizePath(file, winslash = "/"), info)
+  cached <- .viewer_file_md5_cache[[key]]
+  if (!is.null(cached)) {
+    return(cached)
+  }
+  value <- if (requireNamespace("CerebroNexus", quietly = TRUE)) {
+    CerebroNexus:::.viewerPackCrbMd5(file)
+  } else {
+    unname(tools::md5sum(file))
+  }
+  if (!is.na(value)) {
+    assign(key, value, envir = .viewer_file_md5_cache)
+  }
+  value
+}
 ## Viewer Pack assets are verified against their manifest checksum before a
 ## session exposes them. Hash each file version once per process, not once per
 ## session and asset.
@@ -228,7 +278,12 @@ viewerPackReadAsset <- function(pack, path) {
   if (is.null(asset)) {
     return(NULL)
   }
-  value <- tryCatch(qs2::qs_read(asset$file), error = function(error) NULL)
+  read_threads <- viewerRuntimeShared(".cerebroReadThreads")
+  nthreads <- if (is.function(read_threads)) read_threads() else 1L
+  value <- tryCatch(
+    qs2::qs_read(asset$file, nthreads = nthreads),
+    error = function(error) NULL
+  )
   if (!is.null(value)) {
     assign(path, value, envir = pack$cache)
   }
@@ -255,6 +310,27 @@ viewerPackCellBarcodes <- function(pack, index = NULL) {
   cells[index]
 }
 
+## The names of some cells of the Pack. Where the Viewer has written the cell
+## names file of the process (viewerCellNamesRead() in shiny_server.R) they
+## are cut out of it, which creates only these strings; a session that has
+## read every name of the Pack already, or a process without that file, takes
+## them from the Pack's cell order.
+viewerPackCellBarcodesAt <- function(pack, index) {
+  read <- get0("viewerCellNamesRead", mode = "function")
+  if (
+    is.function(read) &&
+      is.list(pack) &&
+      is.environment(pack$cache) &&
+      !exists("common/cell_order.qs2", envir = pack$cache, inherits = FALSE)
+  ) {
+    cells <- tryCatch(read(pack, index), error = function(error) NULL)
+    if (!is.null(cells)) {
+      return(cells)
+    }
+  }
+  viewerPackCellBarcodes(pack, index)
+}
+
 viewerPackTrajectoryIndex <- function(pack, method, name) {
   indexes <- viewerPackReadAsset(
     pack,
@@ -266,24 +342,34 @@ viewerPackTrajectoryIndex <- function(pack, method, name) {
 
 ## Every reader finds a trajectory's cells through the Pack's cell index, so the
 ## row names of its `meta` (1.28 M strings, about 90 MB for mouse brain 1M)
-## are dropped from `object` in place.
+## are dropped from `object` in place. A thin CRB that stores them as metadata
+## rows (the attribute "cerebro_cell_index_rownames") has none to drop; its
+## rows are then the Pack's too, and the object's getTrajectory() is not left
+## to read every cell name for them.
 viewerPackDropTrajectoryNames <- function(pack, object) {
   trajectories <- object$trajectories
   changed <- FALSE
   for (method in names(trajectories)) {
     for (name in names(trajectories[[method]])) {
       meta <- trajectories[[method]][[name]][["meta"]]
-      if (!is.data.frame(meta) || !is.character(attr(meta, "row.names"))) {
+      if (!is.data.frame(meta)) {
+        next
+      }
+      stored <- attr(meta, "row.names")
+      indexed <- isTRUE(attr(meta, "cerebro_cell_index_rownames", exact = TRUE))
+      if (!indexed && !is.character(stored)) {
         next
       }
       index <- viewerPackTrajectoryIndex(pack, method, name)
       if (
         length(index) != nrow(meta) ||
           anyNA(index) ||
-          !all(index >= 1L & index <= pack$cell_count)
+          !all(index >= 1L & index <= pack$cell_count) ||
+          (indexed && !identical(as.integer(stored), index))
       ) {
         next
       }
+      attr(meta, "cerebro_cell_index_rownames") <- NULL
       rownames(meta) <- NULL
       trajectories[[method]][[name]][["meta"]] <- meta
       changed <- TRUE
@@ -392,6 +478,79 @@ viewerPackTrajectoryEdges <- function(pack, method, name) {
   edges
 }
 
+## The Spatial page names the cells of a section by the row names of its
+## coordinates. A thin CRB may store them as metadata rows (the attribute
+## "cerebro_cell_index_rownames"): they are set in `object`, in place, from the
+## Pack's cell names, so that the object's getSpatialData() does not hydrate
+## the thin CRB for them. FALSE when there is nothing to name or no Pack to
+## name it from; getSpatialData() then takes the names of the metadata.
+viewerPackRestoreSpatialNames <- function(pack, object, name) {
+  coordinates <- tryCatch(
+    object$spatial[[name]][["coordinates"]],
+    error = function(error) NULL
+  )
+  if (
+    !is.data.frame(coordinates) ||
+      !isTRUE(attr(coordinates, "cerebro_cell_index_rownames", exact = TRUE)) ||
+      !viewerPackCanonical(pack)
+  ) {
+    return(invisible(FALSE))
+  }
+  index <- attr(coordinates, "row.names")
+  if (!is.integer(index) || anyDuplicated(index)) {
+    return(invisible(FALSE))
+  }
+  cells <- viewerPackCellBarcodesAt(pack, index)
+  if (is.null(cells)) {
+    return(invisible(FALSE))
+  }
+  attr(coordinates, "cerebro_cell_index_rownames") <- NULL
+  attr(coordinates, "row.names") <- cells
+  ## In the object the sessions of the process are cloned from too: reading
+  ## the Pack's cell names takes a second for 800,000 cells, and only the
+  ## first session that opens a section pays it then.
+  for (target in list(object, viewerPackPrototype(object))) {
+    stored <- if (is.environment(target)) {
+      tryCatch(
+        target$spatial[[name]][["coordinates"]],
+        error = function(error) NULL
+      )
+    }
+    if (
+      is.data.frame(stored) &&
+        isTRUE(attr(stored, "cerebro_cell_index_rownames", exact = TRUE)) &&
+        identical(attr(stored, "row.names"), index)
+    ) {
+      spatial <- target$spatial
+      spatial[[name]][["coordinates"]] <- coordinates
+      target$spatial <- spatial
+    }
+  }
+  invisible(TRUE)
+}
+
+## The object the sessions of this process clone the data set of `object` from
+## (crb_cache.R), or NULL.
+viewerPackPrototype <- function(object) {
+  path <- attr(object, "cerebro_dataset_path", exact = TRUE)
+  if (
+    !is.character(path) ||
+      length(path) != 1L ||
+      is.na(path) ||
+      !exists(".crb_process_cache", mode = "environment")
+  ) {
+    return(NULL)
+  }
+  prototype <- get(".crb_process_cache", mode = "environment")[[normalizePath(
+    path,
+    winslash = "/",
+    mustWork = FALSE
+  )]]$object
+  if (is.environment(prototype) && !identical(prototype, object)) {
+    prototype
+  }
+}
+
 viewerPackSpatialIndex <- function(pack, name) {
   indexes <- viewerPackReadAsset(
     pack,
@@ -423,6 +582,39 @@ viewerPackSpatialFrame <- function(pack, name) {
     !is.na(frame$geometry_path) &&
     nzchar(frame$geometry_path)
   if (!isTRUE(valid)) NULL else frame
+}
+
+## The point size the Pack's builder recommended for a section in a panel of
+## 300 x 250 pixels (.viewerPackSpatialPointSize() in core/runtime_shared.R).
+## A data set without a Pack (under 100,000 cells by default), or with a Pack
+## older than the suggestion, gets the same rule from the section's
+## `coordinates` (or a function returning them), counted once per section.
+## NULL when neither gives a size.
+.viewer_spatial_point_size_cache <- new.env(parent = emptyenv())
+viewerPackSpatialPointSize <- function(pack, name, coordinates = NULL) {
+  frame <- viewerPackSpatialFrame(pack, name)
+  size <- suppressWarnings(as.numeric(frame$point_size))
+  if (length(size) == 1L && is.finite(size) && size >= 1 && size <= 20) {
+    return(size)
+  }
+  if (is.function(coordinates)) {
+    coordinates <- tryCatch(coordinates(), error = function(error) NULL)
+  }
+  if (NROW(coordinates) < 1L || NCOL(coordinates) < 2L) {
+    return(NULL)
+  }
+  key <- paste(name, NROW(coordinates))
+  cache <- .viewer_spatial_point_size_cache
+  if (!exists(key, envir = cache, inherits = FALSE)) {
+    suggest <- viewerRuntimeShared(".viewerPackSpatialPointSize")
+    size <- if (is.function(suggest)) {
+      tryCatch(suggest(coordinates), error = function(error) NA_real_)
+    } else {
+      NA_real_
+    }
+    assign(key, if (length(size) == 1L && is.finite(size)) size, envir = cache)
+  }
+  get(key, envir = cache, inherits = FALSE)
 }
 
 viewerPackGroupMetric <- function(pack, group, metric) {
@@ -466,16 +658,53 @@ viewerPackHlaSegments <- function(pack, chain) {
   viewerPackReadAsset(pack, file.path("hla_tcr", paste0(chain, ".qs2")))
 }
 
+## The first frame of a chain: version 3 (format revision 2, without its
+## segments) under its own name, else version 2 of an older Pack (with them).
 viewerPackHlaFirstFrame <- function(pack, chain) {
   if (
     !is.character(chain) || length(chain) != 1L || !chain %in% c("TRA", "TRB")
   ) {
     return(NULL)
   }
-  viewerPackReadAsset(
+  first <- viewerPackReadAsset(
+    pack,
+    file.path("hla_tcr", paste0(chain, ".first.v3.qs2"))
+  )
+  if (is.list(first) && identical(first$version, 3L)) {
+    return(first)
+  }
+  first <- viewerPackReadAsset(
     pack,
     file.path("hla_tcr", paste0(chain, ".first.qs2"))
   )
+  if (is.list(first) && !identical(first$version, 3L)) first else NULL
+}
+
+## The Pack path of a chain's first frame, NULL without one.
+viewerPackHlaFirstFramePath <- function(pack, chain) {
+  paths <- file.path(
+    "hla_tcr",
+    paste0(chain, c(".first.v3.qs2", ".first.qs2"))
+  )
+  paths <- paths[paths %in% as.character(pack$manifest$assets$path)]
+  if (length(paths)) paths[[1L]] else NULL
+}
+
+## The segments of a first frame (the initial samples' parsed rows). A Pack of
+## format revision 2 keeps them out of the first frame (version 3), in a file
+## read only when they are needed, not before the first view draws: NULL for a
+## Pack without that file, whose first frame (version 2) holds them.
+viewerPackHlaFirstSegments <- function(pack, chain) {
+  if (
+    !is.character(chain) || length(chain) != 1L || !chain %in% c("TRA", "TRB")
+  ) {
+    return(NULL)
+  }
+  value <- viewerPackReadAsset(
+    pack,
+    file.path("hla_tcr", paste0(chain, ".first.segments.qs2"))
+  )
+  if (is.data.frame(value)) value else NULL
 }
 
 viewerPackImmuneIndex <- function(pack, receptor) {
@@ -497,6 +726,112 @@ viewerPackImmuneEncoded <- function(pack, version) {
   }
   value <- viewerPackReadAsset(pack, "immune/encoded.qs2")
   if (is.list(value) && identical(value$version, version)) value else NULL
+}
+
+## The default Clonal projection frame of `receptor` and clone column `column`
+## (R/viewer_pack.R, .viewerPackImmuneClonalFrames()), from the Pack's
+## `immune_clonal_frames`: its rows (`cells`), the verified `subset` (uint32
+## canonical rows in paint order) and `codes` (uint8, each row's trace) assets
+## and the traces' expansion codes (`trace_codes`, 0 the grey background).
+## NULL for a Pack without one (built before them), or one made with another
+## frame `version`, clone-size `bins` or `max_background` than the Viewer's.
+viewerPackImmuneClonalFrame <- function(
+  pack,
+  receptor,
+  column,
+  version,
+  bins,
+  max_background
+) {
+  frames <- pack$manifest$immune_clonal_frames
+  if (!is.data.frame(frames) || !nrow(frames)) {
+    return(NULL)
+  }
+  row <- which(
+    as.character(frames$receptor) == as.character(receptor) &
+      as.character(frames$clone_column) == as.character(column)
+  )
+  if (length(row) != 1L) {
+    return(NULL)
+  }
+  frame <- lapply(as.list(frames[row, , drop = FALSE]), function(value) {
+    value[[1L]]
+  })
+  string <- function(value) {
+    is.character(value) && length(value) == 1L && !is.na(value) && nzchar(value)
+  }
+  cells <- suppressWarnings(as.integer(frame$cells))
+  stored_bins <- if (string(frame$bins)) {
+    suppressWarnings(as.numeric(strsplit(frame$bins, ",", fixed = TRUE)[[1L]]))
+  }
+  if (
+    !identical(
+      suppressWarnings(as.integer(frame$version)),
+      as.integer(version)
+    ) ||
+      !identical(stored_bins, as.numeric(bins)) ||
+      !identical(
+        suppressWarnings(as.integer(frame$max_background)),
+        as.integer(max_background)
+      ) ||
+      length(cells) != 1L ||
+      is.na(cells) ||
+      cells < 1L ||
+      cells > pack$cell_count ||
+      !identical(frame$codes_dtype, "uint8") ||
+      !string(frame$subset_path) ||
+      !string(frame$codes_path) ||
+      !string(frame$dictionary_path)
+  ) {
+    return(NULL)
+  }
+  subset <- viewerPackVerifiedAsset(
+    pack,
+    frame$subset_path,
+    accept = function(asset) {
+      identical(asset$dtype, "uint32") &&
+        identical(asset$dimensions, cells) &&
+        identical(asset$bytes, as.numeric(cells) * 4)
+    }
+  )
+  codes <- if (!is.null(subset)) {
+    viewerPackVerifiedAsset(
+      pack,
+      frame$codes_path,
+      accept = function(asset) {
+        identical(asset$dtype, "uint8") &&
+          identical(asset$dimensions, cells) &&
+          identical(asset$bytes, as.numeric(cells))
+      }
+    )
+  }
+  dictionary <- if (!is.null(codes)) {
+    viewerPackVerifiedAsset(pack, frame$dictionary_path)
+  }
+  if (is.null(dictionary)) {
+    return(NULL)
+  }
+  trace_codes <- tryCatch(
+    as.integer(jsonlite::read_json(dictionary$file, simplifyVector = TRUE)),
+    error = function(error) NULL
+  )
+  if (
+    !length(trace_codes) ||
+      !identical(length(trace_codes), dictionary$dimensions) ||
+      anyNA(trace_codes) ||
+      anyDuplicated(trace_codes) ||
+      any(trace_codes < 0L | trace_codes >= length(bins))
+  ) {
+    return(NULL)
+  }
+  list(
+    receptor = as.character(receptor),
+    column = as.character(column),
+    cells = cells,
+    subset = subset,
+    codes = codes,
+    trace_codes = trace_codes
+  )
 }
 
 ## The clones `ids` of `column` on `chain`, read from the blocks that hold

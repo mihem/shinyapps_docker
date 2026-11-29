@@ -14,7 +14,6 @@ spatial_projection_dataset <- function() {
 spatial_projection_selection_dataset <- reactiveVal(
   isolate(spatial_projection_dataset())
 )
-
 ## Sample, FOV and ROI choices depend on each other, so this reactive follows
 ## those inputs. Only the small scene output below rebuilds from it; the plot
 ## type and gene pickers rebuild for a new dataset, never for a scene change.
@@ -56,7 +55,20 @@ spatial_projection_scene <- reactive({
       logical(1)
     )]
   }
-  requested_spatial <- input[["spatial_projection_to_display"]]
+  ## The single view's section. In the grid the scene keeps the one it had:
+  ## changing among several sections only rearranges the drawn panels.
+  chosen_sections <- spatial_projection_chosen_sections(
+    input,
+    availableSpatial()
+  )
+  requested_spatial <- if (length(chosen_sections) > 1L) {
+    isolate(spatial_projection_scene_state())$current_spatial %||%
+      chosen_sections[[1L]]
+  } else if (length(chosen_sections)) {
+    chosen_sections[[1L]]
+  } else {
+    NULL
+  }
   current_spatial <- if (dataset_changed) {
     NULL
   } else {
@@ -65,28 +77,23 @@ spatial_projection_scene <- reactive({
   if (is.null(current_spatial) || !(current_spatial %in% spatial_names)) {
     current_spatial <- spatial_names[[1L]]
   }
-  current_sd <- tryCatch(
-    getSpatialData(current_spatial),
-    error = function(error) list()
-  )
   spatial_choices <- stats::setNames(spatial_names, spatial_names)
-  current_cells <- rownames(current_sd[["coordinates"]]) %||% character()
-  if (nzchar(selected_sample)) {
-    current_sample <- spatial_metadata_facet(
-      metadata,
-      current_cells,
-      spatial_sample_fields
-    )
-    current_cells <- names(current_sample$by_cell)[
-      !is.na(current_sample$by_cell) &
-        current_sample$by_cell == selected_sample
-    ]
+  ## The section's cells by metadata row, kept for the data set: no cell name
+  ## is matched for a sample, FOV or ROI change. Its cell names are read only
+  ## without an integer index (no Viewer Pack and no stored rows).
+  current_cells <- function() {
+    record <- tryCatch(getSpatialData(current_spatial), error = function(e) {
+      list()
+    })
+    rownames(record[["coordinates"]]) %||% character()
   }
-  roi_values <- spatial_metadata_facet(
+  current_scope <- spatial_section_scope(
+    current_spatial,
+    selected_sample,
     metadata,
-    current_cells,
-    spatial_roi_fields
-  )$values
+    current_cells
+  )
+  roi_values <- current_scope$roi_values
   requested_roi <- input[["spatial_projection_roi"]]
   selected_roi <- if (dataset_changed) {
     spatial_default_roi_selection(roi_values)
@@ -98,9 +105,11 @@ spatial_projection_scene <- reactive({
   if (!selected_roi %in% c(roi_modes, roi_values)) {
     selected_roi <- spatial_default_roi_selection(roi_values)
   }
+  current_rows <- current_scope$scoped_rows %||%
+    spatial_section_metadata_rows(current_spatial, metadata, current_cells)
   split_columns <- intersect(
     metadata_cols,
-    spatial_split_columns(metadata, current_cells, getGroups())
+    spatial_split_columns_at(metadata, current_rows, getGroups())
   )
   spatial_split_none_value <- "__none__"
   selected_split <- if (dataset_changed) {
@@ -112,12 +121,44 @@ spatial_projection_scene <- reactive({
   if (!selected_split %in% c(spatial_split_none_value, split_columns)) {
     selected_split <- spatial_split_none_value
   }
+  ## The Sections field: one section is the single view, several the grid
+  ## (all of the data set's sections, whatever the sample). A new data set
+  ## starts as its author chose: its first section, or all of them.
+  all_sections <- availableSpatial()
+  sections_default <- if (
+    identical(spatial_projection_default_layout(), "grid")
+  ) {
+    all_sections
+  } else {
+    current_spatial
+  }
+  ## A browser without a GPU shows 2 panels at a time (the browser reports the
+  ## limit; read without a dependency, lifting it keeps the sections shown).
+  panel_cap <- suppressWarnings(as.integer(isolate(input[[
+    "cerebro_panel_cap"
+  ]])))
+  if (length(panel_cap) == 1L && !is.na(panel_cap) && panel_cap > 0L) {
+    sections_default <- sections_default[
+      seq_len(min(length(sections_default), panel_cap))
+    ]
+  }
   list(
     dataset_changed = dataset_changed,
     colour_groups = colour_groups,
     sample_values = sample_values,
     selected_sample = selected_sample,
     spatial_choices = spatial_choices,
+    grid_choices = stats::setNames(all_sections, all_sections),
+    sections_default = sections_default,
+    ## Without a projection list the grid simply offers no embedding.
+    grid_projections = if (length(all_sections) > 1L) {
+      tryCatch(
+        as.character(availableProjections() %||% character()),
+        error = function(error) character()
+      )
+    } else {
+      character()
+    },
     current_spatial = current_spatial,
     roi_values = roi_values,
     selected_roi = selected_roi,
@@ -126,9 +167,64 @@ spatial_projection_scene <- reactive({
   )
 })
 
+## The scene the toolbar shows, published on change only. Its controls bind in
+## the browser with the values the scene chose; that recomputes the scene to
+## the same result, and must not render the scene and the background picker
+## again (a second and third round trip on the first visit).
+spatial_projection_scene_state <- reactiveVal(NULL)
+observe(
+  {
+    ## Off the Spatial page nothing shows the scene (unset in server tests).
+    sidebar <- input[["sidebar"]]
+    if (!is.null(sidebar) && !identical(sidebar, "spatial")) {
+      return(invisible(NULL))
+    }
+    scene <- tryCatch(spatial_projection_scene(), error = function(error) NULL)
+    if (!is.null(scene)) {
+      scene$dataset_changed <- NULL
+      viewerPublishChanged(spatial_projection_scene_state, scene)
+    }
+  },
+  priority = 1000
+)
+spatial_projection_scene_shown <- reactive({
+  scene <- spatial_projection_scene_state()
+  req(scene)
+  scene
+})
+
 output[["spatial_projection_scene_UI"]] <- renderUI({
-  scene <- spatial_projection_scene()
-  tagList(
+  scene <- spatial_projection_scene_shown()
+  ## Several sections draw the grid; one draws the single view, with its
+  ## sample and ROI controls.
+  grid_js <- paste(
+    "input.spatial_projection_sections &&",
+    "input.spatial_projection_sections.length > 1"
+  )
+  ## What the field holds, in its order (a re-render must not reorder it):
+  ## the chosen sections first, as selectize lists the selected options in
+  ## the order of the choices.
+  selected <- intersect(
+    as.character(isolate(input[["spatial_projection_sections"]]) %||% ""),
+    scene$grid_choices
+  )
+  if (!length(selected)) {
+    selected <- scene$sections_default
+  }
+  ordered <- c(selected, setdiff(scene$grid_choices, selected))
+  sections <- selectizeInput(
+    "spatial_projection_sections",
+    label = "Sections",
+    choices = stats::setNames(ordered, ordered),
+    selected = selected,
+    multiple = TRUE,
+    options = list(
+      plugins = list("remove_button"),
+      closeAfterSelect = FALSE,
+      placeholder = "Pick one or more sections"
+    )
+  )
+  single_controls <- tagList(
     if (length(scene$sample_values) > 1L) {
       selectInput(
         "spatial_projection_sample",
@@ -137,12 +233,6 @@ output[["spatial_projection_scene_UI"]] <- renderUI({
         selected = scene$selected_sample
       )
     },
-    selectInput(
-      "spatial_projection_to_display",
-      label = "FOV / section",
-      choices = scene$spatial_choices,
-      selected = scene$current_spatial
-    ),
     if (length(scene$roi_values)) {
       selectizeInput(
         "spatial_projection_roi",
@@ -158,6 +248,53 @@ output[["spatial_projection_scene_UI"]] <- renderUI({
       )
     }
   )
+  if (length(scene$grid_choices) < 2L) {
+    return(tagList(sections, single_controls))
+  }
+  tagList(
+    sections,
+    cerebroPanelCapNote(),
+    conditionalPanel(
+      condition = paste0("!(", grid_js, ")"),
+      div(class = "spatial-single-controls", single_controls)
+    ),
+    conditionalPanel(
+      condition = grid_js,
+      div(
+        class = "spatial-grid-controls",
+        cerebroColumnsInput(
+          "spatial_projection_grid_columns",
+          most = length(scene$grid_choices),
+          selected = isolate(input[["spatial_projection_grid_columns"]])
+        ),
+        selectInput(
+          "spatial_projection_grid_projection",
+          label = "Embedding",
+          choices = c(
+            "None" = "__none__",
+            stats::setNames(scene$grid_projections, scene$grid_projections)
+          ),
+          selected = isolate(input[["spatial_projection_grid_projection"]]) %||%
+            "__none__"
+        ),
+        ## A switch, as Linked views' Cross-view highlight: zooming or panning
+        ## one section moves the others to the same part of their tissue.
+        div(
+          class = "cerebro-groups-switches",
+          title = "Zoom and pan every section together",
+          shinyWidgets::materialSwitch(
+            inputId = "spatial_projection_grid_sync_zoom",
+            label = "Sync zoom",
+            value = isTRUE(isolate(input[[
+              "spatial_projection_grid_sync_zoom"
+            ]])),
+            status = "primary",
+            inline = TRUE
+          )
+        )
+      )
+    )
+  )
 })
 
 ## Split-by choices follow the selected scene; update them in place so the
@@ -167,7 +304,7 @@ observe({
   ## Nothing to update until the main controls have mounted the selector; a
   ## choice in it must not run this and reset it to the scene's old value.
   req(!is.null(isolate(input[["spatial_projection_split_by"]])))
-  scene <- spatial_projection_scene()
+  scene <- spatial_projection_scene_shown()
   updateSelectizeInput(
     session,
     "spatial_projection_split_by",
@@ -189,12 +326,19 @@ output[["spatial_projection_main_parameters_UI"]] <- renderUI({
   } else {
     isolate(input[["spatial_projection_plot_type"]]) %||% "ImageDimPlot"
   }
+  ## The scene controls (spatial_projection_scene_UI) are a sibling output in
+  ## the page shell (UI.R): nested here, they would wait for this output to
+  ## reach the browser and bind before rendering.
   tagList(
-    uiOutput("spatial_projection_scene_UI"),
     selectInput(
       "spatial_projection_plot_type",
-      label = "Plot type",
-      choices = c("ImageDimPlot", "ImageFeaturePlot", "Co-expression (RGB)"),
+      label = "Display mode",
+      ## The values stay Seurat's names; the labels say what is drawn.
+      choices = c(
+        "Groups" = "ImageDimPlot",
+        "Gene expression" = "ImageFeaturePlot",
+        "RGB co-expression" = "Co-expression (RGB)"
+      ),
       selected = plot_type
     ),
     conditionalPanel(
@@ -207,11 +351,14 @@ output[["spatial_projection_main_parameters_UI"]] <- renderUI({
           choices = colour_groups$choices,
           selected = colour_groups$selected
         ),
-        selectizeInput(
-          "spatial_projection_split_by",
-          label = "Split by",
-          choices = scene$split_choices,
-          selected = scene$selected_split
+        conditionalPanel(
+          condition = "!(input.spatial_projection_sections && input.spatial_projection_sections.length > 1)",
+          selectizeInput(
+            "spatial_projection_split_by",
+            label = "Split by",
+            choices = scene$split_choices,
+            selected = scene$selected_split
+          )
         )
       )
     ),
@@ -219,7 +366,7 @@ output[["spatial_projection_main_parameters_UI"]] <- renderUI({
       condition = "input.spatial_projection_plot_type == 'ImageFeaturePlot'",
       selectizeInput(
         "spatial_projection_feature_to_display",
-        label = "Feature/Gene",
+        label = "Gene",
         choices = NULL,
         multiple = FALSE,
         options = list(
@@ -236,38 +383,19 @@ output[["spatial_projection_main_parameters_UI"]] <- renderUI({
       condition = "input.spatial_projection_plot_type == 'Co-expression (RGB)'",
       div(
         class = "spatial-rgb-controls",
-        selectizeInput(
-          "spatial_projection_coexpr_r",
-          label = "Red channel gene",
-          choices = NULL,
-          options = list(
-            maxOptions = 1000,
-            placeholder = 'Gene for red...',
-            create = FALSE,
-            loadThrottle = 300
-          )
+        cerebroRgbGeneFields(
+          paste0("spatial_projection_coexpr_", c("r", "g", "b"))
         ),
-        selectizeInput(
-          "spatial_projection_coexpr_g",
-          label = "Green channel gene",
-          choices = NULL,
-          options = list(
-            maxOptions = 1000,
-            placeholder = 'Gene for green...',
-            create = FALSE,
-            loadThrottle = 300
-          )
-        ),
-        selectizeInput(
-          "spatial_projection_coexpr_b",
-          label = "Blue channel gene",
-          choices = NULL,
-          options = list(
-            maxOptions = 1000,
-            placeholder = 'Gene for blue...',
-            create = FALSE,
-            loadThrottle = 300
-          )
+        ## As on Gene expression; in the grid, every section splits.
+        selectInput(
+          "spatial_projection_rgb_layout",
+          "RGB layout",
+          choices = c(
+            "Composite RGB" = "composite",
+            "Separate channels" = "separate"
+          ),
+          selected = isolate(input[["spatial_projection_rgb_layout"]]) %||%
+            "composite"
         )
       )
     )
@@ -276,45 +404,94 @@ output[["spatial_projection_main_parameters_UI"]] <- renderUI({
 
 spatial_background_selection_scope <- reactiveVal(NULL)
 
-output[["spatial_projection_background_selector_UI"]] <- renderUI({
+## The FOV, sample and ROI the background picker is for: the bound scene
+## inputs or, until they bind, the values they will bind with (the first
+## sample when there are several, the first section showing it), as the frame
+## takes them (obj_projection_parameters_plot.R). Published on change only, so
+## the scene controls binding in the browser do not render the picker again.
+spatial_background_scope <- reactive({
   req(data_set())
-  req(length(availableSpatial()) > 0)
-
-  current_spatial <- input[["spatial_projection_to_display"]]
+  spatial_names <- availableSpatial()
+  req(length(spatial_names) > 0)
+  selected_sample <- input[["spatial_projection_sample"]]
   if (
-    is.null(current_spatial) ||
-      !(current_spatial %in% availableSpatial())
+    is.null(selected_sample) &&
+      !"spatial_projection_sample" %in% isolate(names(input))
   ) {
-    current_spatial <- availableSpatial()[1]
-  }
-  current_sd <- tryCatch(
-    getSpatialData(current_spatial),
-    error = function(e) NULL
-  )
-  current_cells <- rownames(current_sd[["coordinates"]]) %||% character()
-  selected_sample <- input[["spatial_projection_sample"]] %||% ""
-  if (nzchar(selected_sample)) {
-    current_sample <- spatial_metadata_facet(
-      viewerProjectionFirstFrameMetadata(),
-      current_cells,
-      spatial_sample_fields
+    samples <- tryCatch(
+      unique(unlist(spatial_section_samples()$values, use.names = FALSE)),
+      error = function(error) character()
     )
-    current_cells <- names(current_sample$by_cell)[
-      !is.na(current_sample$by_cell) &
-        current_sample$by_cell == selected_sample
-    ]
+    selected_sample <- if (length(samples) > 1L) samples[[1L]] else ""
   }
-  roi_values <- spatial_metadata_facet(
+  selected_sample <- selected_sample %||% ""
+  current_spatial <- spatial_projection_single_section(
+    input,
+    availableSpatial()
+  )
+  if (is.null(current_spatial) || !(current_spatial %in% spatial_names)) {
+    shown <- tryCatch(
+      spatial_sample_sections(selected_sample)$sections,
+      error = function(error) character()
+    )
+    current_spatial <- if (length(shown) && shown[[1L]] %in% spatial_names) {
+      shown[[1L]]
+    } else {
+      spatial_names[[1L]]
+    }
+  }
+  roi_values <- spatial_section_scope(
+    current_spatial,
+    selected_sample,
     viewerProjectionFirstFrameMetadata(),
-    current_cells,
-    spatial_roi_fields
-  )$values
+    function() {
+      record <- tryCatch(getSpatialData(current_spatial), error = function(e) {
+        list()
+      })
+      rownames(record[["coordinates"]]) %||% character()
+    }
+  )$roi_values
   selected_roi <- input[["spatial_projection_roi"]] %||%
     spatial_default_roi_selection(roi_values)
   roi_modes <- c("__all__", if (length(roi_values) > 1L) "__separate__")
   if (!selected_roi %in% c(roi_modes, roi_values)) {
     selected_roi <- spatial_default_roi_selection(roi_values)
   }
+  list(
+    data = data_set(),
+    spatial = current_spatial,
+    sample = selected_sample,
+    roi_values = roi_values,
+    roi = selected_roi
+  )
+})
+spatial_background_scope_state <- reactiveVal(NULL)
+observe(
+  {
+    ## Off the Spatial page nothing shows the picker (unset in server tests).
+    sidebar <- input[["sidebar"]]
+    if (!is.null(sidebar) && !identical(sidebar, "spatial")) {
+      return(invisible(NULL))
+    }
+    scope <- tryCatch(spatial_background_scope(), error = function(error) NULL)
+    if (!is.null(scope)) {
+      viewerPublishChanged(spatial_background_scope_state, scope)
+    }
+  },
+  priority = 1000
+)
+
+output[["spatial_projection_background_selector_UI"]] <- renderUI({
+  scope <- spatial_background_scope_state()
+  req(scope)
+  current_spatial <- scope$spatial
+  selected_sample <- scope$sample
+  roi_values <- scope$roi_values
+  selected_roi <- scope$roi
+  current_sd <- tryCatch(
+    getSpatialData(current_spatial, name_cells = FALSE),
+    error = function(e) NULL
+  )
   embedded_images <- if (is.null(current_sd)) {
     list()
   } else {
@@ -502,5 +679,88 @@ outputOptions(
 outputOptions(
   output,
   "spatial_projection_background_selector_UI",
+  suspendWhenHidden = TRUE
+)
+
+## The grid's picture picker: the pictures grouped by section, as the Sections
+## field and Linked views' Colour by look. A section starts with its first
+## picture, as the single view does, and keeps what was chosen for it (or
+## removed) while other sections come and go; a section shows at most one
+## (choosing another in its group replaces it); another data set starts over.
+## Each chosen picture is a removable chip named "section: picture".
+spatial_grid_background_dataset <- reactiveVal(NULL)
+spatial_grid_background_seen <- reactiveVal(character())
+spatial_grid_background_js <- list(
+  on_item_add = paste0(
+    "function(value) {",
+    "var group = value.replace(/-background-.*/, '');",
+    "this.items.slice().forEach(function(item) {",
+    "if (item !== value && item.replace(/-background-.*/, '') === group) ",
+    "this.removeItem(item, true);",
+    "}, this);",
+    "this.refreshItems();",
+    "}"
+  ),
+  render = paste0(
+    "{",
+    "item: function(item, escape) {",
+    "return '<div class=\"item\">' + escape(item.optgroup || '') + ': ' +",
+    "escape(item.label) + '</div>';",
+    "}",
+    "}"
+  )
+)
+
+output[["spatial_projection_grid_background_UI"]] <- renderUI({
+  sections <- availableSpatial()
+  chosen <- spatial_projection_chosen_sections(input, sections)
+  req(length(chosen) > 1L)
+  dataset <- viewer_current_dataset_key()
+  groups <- spatial_grid_background_groups(
+    if (exists("Cerebro.options")) Cerebro.options else NULL,
+    dataset,
+    chosen,
+    sections,
+    spatial_grid_section_record
+  )
+  if (!length(groups)) {
+    return(NULL)
+  }
+  previous <- isolate(input[["spatial_projection_grid_background_images"]])
+  if (!identical(isolate(spatial_grid_background_dataset()), dataset)) {
+    previous <- NULL
+    spatial_grid_background_dataset(dataset)
+    spatial_grid_background_seen(character())
+  }
+  tokens <- unlist(lapply(groups, function(group) unname(group$tokens)))
+  ## The sections new to the picker start with their first picture.
+  seen <- isolate(spatial_grid_background_seen())
+  fresh <- setdiff(names(groups), seen)
+  spatial_grid_background_seen(union(seen, names(groups)))
+  starts <- unlist(lapply(groups[fresh], function(group) {
+    unname(group$tokens)[[1L]]
+  }))
+  div(
+    class = "spatial-grid-background-picker",
+    selectizeInput(
+      "spatial_projection_grid_background_images",
+      label = "Background images",
+      choices = lapply(groups, function(group) {
+        stats::setNames(unname(group$tokens), names(group$tokens))
+      }),
+      selected = union(intersect(previous %||% character(), tokens), starts),
+      multiple = TRUE,
+      options = list(
+        plugins = list("remove_button"),
+        onItemAdd = I(spatial_grid_background_js$on_item_add),
+        render = I(spatial_grid_background_js$render)
+      )
+    ),
+    role = "group"
+  )
+})
+outputOptions(
+  output,
+  "spatial_projection_grid_background_UI",
   suspendWhenHidden = TRUE
 )

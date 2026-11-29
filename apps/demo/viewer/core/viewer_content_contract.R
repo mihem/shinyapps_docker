@@ -148,13 +148,19 @@ builderViewerDisplayDefaults <- function(value = NULL) {
     projection_keep_square = FALSE,
     gene_draw_border = FALSE,
     gene_keep_square = FALSE,
-    gene_plotting_order = "Input order",
+    gene_plotting_order = "Highest expression on top",
     gene_show_trend_line = TRUE,
     gene_trend_line_width = 2,
     spatial_group_labels = FALSE,
     spatial_draw_border = FALSE,
     spatial_keep_square = FALSE,
     spatial_region_outlines = FALSE,
+    ## Points get a light outline over a dark picture (a fluorescence image),
+    ## where they would be lost; readers can switch it off.
+    spatial_picture_outline = TRUE,
+    ## A data set with several spatial entries opens Spatial as the grid of
+    ## all of them, or as one section; one entry always opens as one section.
+    spatial_layout = "grid",
     trajectory_group_labels = FALSE,
     trajectory_draw_border = TRUE,
     trajectory_keep_square = FALSE,
@@ -190,7 +196,7 @@ builderViewerDisplayDefaults <- function(value = NULL) {
     typeof(x) %in% type && !is.object(x) && length(x) == 1L && !is.na(x)
   }
   flags <- grep(
-    "(^|_)(group_labels|draw_border|keep_square|region_outlines|show_trend_line)$",
+    "(^|_)(group_labels|draw_border|keep_square|region_outlines|picture_outline|show_trend_line)$",
     names(defaults),
     value = TRUE
   )
@@ -207,6 +213,7 @@ builderViewerDisplayDefaults <- function(value = NULL) {
     gene_panel_mode = c("shared", "distinct"),
     gene_panel_palette = c("default", "soft"),
     gene_plotting_order = c("Input order", "Highest expression on top"),
+    spatial_layout = c("single", "grid"),
     hla_legend_mode = c("auto", "always", "never")
   )
   ranges <- list(
@@ -318,7 +325,8 @@ builder_viewer_spatial_scene <- function(
 builder_viewer_spatial_annotation <- function(
   metadata,
   cells,
-  candidates
+  candidates,
+  .row_index = NULL
 ) {
   empty <- list(
     field = NULL,
@@ -339,12 +347,16 @@ builder_viewer_spatial_annotation <- function(
     return(empty)
   }
   field <- colnames(metadata)[[matches[[1L]]]]
-  keys <- if ("cell_barcode" %in% colnames(metadata)) {
-    as.character(metadata[["cell_barcode"]])
+  row_index <- if (!is.null(.row_index)) {
+    .row_index
   } else {
-    rownames(metadata)
+    keys <- if ("cell_barcode" %in% colnames(metadata)) {
+      as.character(metadata[["cell_barcode"]])
+    } else {
+      rownames(metadata)
+    }
+    match(cells, keys)
   }
-  row_index <- match(cells, keys)
   values <- metadata[[field]][row_index[!is.na(row_index)]]
   if (!is.atomic(values) || is.list(values)) {
     return(empty)
@@ -397,97 +409,101 @@ builder_viewer_spatial_scene_label <- function(id, annotations) {
   )
 }
 
-builder_viewer_page_catalog <- function() {
-  list(
-    always = .builder_page_table(
-      id = c(
-        "data_info",
-        "projection",
-        "linked_views",
-        "groups",
-        "gene_expression",
-        "gene_id_conversion",
-        "color_management",
-        "about"
-      ),
-      tab_name = c(
-        "loadData",
-        "overview",
-        "coordinated_views",
-        "groups",
-        "geneExpression",
-        "geneIdConversion",
-        "color_management",
-        "about"
-      ),
-      label = c(
-        "Data info",
-        "Projection",
-        "Linked views",
-        "Groups",
-        "Gene expression",
-        "Gene ID conversion",
-        "Color management",
-        "About"
-      ),
-      icon = c(
-        "info",
-        "home",
-        "link",
-        "layer-group",
-        "signal",
-        "barcode",
-        "palette",
-        "at"
-      )
+## The catalog is the same for as long as R runs and every manifest validation
+## reads it, several hundred times for one edit in the Builder: build it once.
+.builder_viewer_pages <- list(
+  always = .builder_page_table(
+    id = c(
+      "data_info",
+      "projection",
+      "linked_views",
+      "groups",
+      "gene_expression",
+      "gene_id_conversion",
+      "color_management",
+      "about"
     ),
-    conditional = .builder_page_table(
-      id = c(
-        "marker_genes",
-        "most_expressed_genes",
-        "enriched_pathways",
-        "extra_material",
-        "immune_repertoire",
-        "trajectory",
-        "spatial",
-        "trekker",
-        "hla_tcr_motifs"
-      ),
-      tab_name = c(
-        "markerGenes",
-        "mostExpressedGenes",
-        "enrichedPathways",
-        "extra_material",
-        "immune_repertoire",
-        "trajectory",
-        "spatial",
-        "trekker",
-        "hla_tcr_motifs"
-      ),
-      label = c(
-        "Marker genes",
-        "Most expressed genes",
-        "Enriched pathways",
-        "Extra material",
-        "Immune repertoire",
-        "Trajectory",
-        "Spatial",
-        "Trekker",
-        "HLA & TCR Motifs"
-      ),
-      icon = c(
-        "list-alt",
-        "bullhorn",
-        "project-diagram",
-        "gift",
-        "dna",
-        "route",
-        "map-pin",
-        "map-marked-alt",
-        "project-diagram"
-      )
+    tab_name = c(
+      "loadData",
+      "overview",
+      "coordinated_views",
+      "groups",
+      "geneExpression",
+      "geneIdConversion",
+      "color_management",
+      "about"
+    ),
+    label = c(
+      "Data info",
+      "Projection",
+      "Linked views",
+      "Groups",
+      "Gene expression",
+      "Gene ID conversion",
+      "Color management",
+      "About"
+    ),
+    icon = c(
+      "info",
+      "home",
+      "link",
+      "layer-group",
+      "signal",
+      "barcode",
+      "palette",
+      "at"
+    )
+  ),
+  conditional = .builder_page_table(
+    id = c(
+      "marker_genes",
+      "most_expressed_genes",
+      "enriched_pathways",
+      "extra_material",
+      "immune_repertoire",
+      "trajectory",
+      "spatial",
+      "trekker",
+      "hla_tcr_motifs"
+    ),
+    tab_name = c(
+      "markerGenes",
+      "mostExpressedGenes",
+      "enrichedPathways",
+      "extra_material",
+      "immune_repertoire",
+      "trajectory",
+      "spatial",
+      "trekker",
+      "hla_tcr_motifs"
+    ),
+    label = c(
+      "Marker genes",
+      "Most expressed genes",
+      "Enriched pathways",
+      "Extra material",
+      "Immune repertoire",
+      "Trajectory",
+      "Spatial",
+      "Trekker",
+      "HLA & TCR Motifs"
+    ),
+    icon = c(
+      "list-alt",
+      "bullhorn",
+      "project-diagram",
+      "gift",
+      "dna",
+      "route",
+      "map-pin",
+      "map-marked-alt",
+      "project-diagram"
     )
   )
+)
+
+builder_viewer_page_catalog <- function() {
+  .builder_viewer_pages
 }
 
 builder_viewer_known_page_ids <- function() {

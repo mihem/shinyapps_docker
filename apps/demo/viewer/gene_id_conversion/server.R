@@ -1,39 +1,37 @@
 ##----------------------------------------------------------------------------##
 ## Table of gene IDs and symbols.
 ##----------------------------------------------------------------------------##
-output[["gene_info"]] <- DT::renderDataTable({
-  if (input[["geneIdConversion_organism"]] == "mouse") {
-    conversion_table <- read.table(
-      paste0(Cerebro.options$cerebro_root, "/extdata/mm10_gene_ID_name.tsv.gz"),
-      sep = "\t",
-      header = TRUE,
-      stringsAsFactors = FALSE
-    )
-  } else if (input[["geneIdConversion_organism"]] == "human") {
-    conversion_table <- read.table(
-      paste0(Cerebro.options$cerebro_root, "/extdata/hg38_gene_ID_name.tsv.gz"),
-      sep = "\t",
-      header = TRUE,
-      stringsAsFactors = FALSE
-    )
-  }
-  DT::datatable(
-    style = "bootstrap",
-    conversion_table,
-    filter = "none",
-    selection = "multiple",
-    escape = TRUE,
-    rownames = FALSE,
-    extensions = "Buttons",
-    options = list(
-      scrollX = TRUE,
-      dom = "Bfrtip",
-      buttons = c("copy", "excel", "csv", "print"),
-      lengthMenu = c(15, 30, 50, 100),
-      pageLength = 50
-    )
-  )
+output[["gene_info_UI"]] <- renderUI({
+  DT::dataTableOutput("gene_info")
 })
+
+output[["gene_info"]] <- viewerLazyRender(function() {
+  DT::renderDataTable({
+    ## read once per process (viewerGeneIdTable() in shiny_server.R)
+    conversion_table <- viewerGeneIdTable(input[["geneIdConversion_organism"]])
+    req(conversion_table)
+    DT::datatable(
+      style = "bootstrap",
+      conversion_table,
+      filter = "none",
+      selection = "multiple",
+      escape = TRUE,
+      rownames = FALSE,
+      extensions = "Buttons",
+      options = list(
+        scrollX = TRUE,
+        deferRender = TRUE,
+        autoWidth = FALSE,
+        dom = "Bfrtip",
+        buttons = c("copy", "excel", "csv", "print"),
+        lengthMenu = c(15, 30, 50, 100),
+        pageLength = 50
+      )
+    )
+  })
+})
+outputOptions(output, "gene_info_UI", priority = 10)
+outputOptions(output, "gene_info", suspendWhenHidden = FALSE)
 
 ##----------------------------------------------------------------------------##
 ## Info box that gets shown when pressing the "info" button.

@@ -21,7 +21,16 @@ expressionPlotOrderLabel <- function(highest_on_top) {
   if (isTRUE(highest_on_top)) "Highest expression on top" else "Input order"
 }
 
+## The display mode the selector (UI_projection_controls.R) opens on.
+expression_projection_default_display_mode <- "combined"
+
+## The sidebar's "Highest expression on top" (load_data/preferences.R) when it is bound,
+## else the author's page default.
 expression_projection_default_plotting_order <- function() {
+  chosen <- isolate(input[["expression_on_top_checkbox"]])
+  if (!is.null(chosen)) {
+    return(isTRUE(chosen))
+  }
   identical(
     current_page_display_defaults("gene")$plotting_order,
     "Highest expression on top"
@@ -43,7 +52,7 @@ expression_projection_plotting_order <- viewerControlValue(
 expression_projection_display_mode <- viewerControlValue(
   input,
   "expression_projection_genes_in_separate_panels",
-  function() "combined"
+  function() expression_projection_default_display_mode
 )
 
 cerebroObserveLocalAppearance("expression_projection", input, session)
@@ -61,17 +70,7 @@ expression_projection_selected_projection <- reactive({
           available_trajectory_names
         )
   ) {
-    shared <- isolate(input[["coordviews_shared_base"]])
-    selected_projection <- as.character(shared$projection %||% "")
-    if (!selected_projection %in% available_projections) {
-      selected_projection <- if (length(available_projections)) {
-        available_projections[[1L]]
-      } else if (length(available_trajectory_names)) {
-        available_trajectory_names[[1L]]
-      } else {
-        NULL
-      }
-    }
+    selected_projection <- expression_projection_default_projection()
   }
   req(
     selected_projection,
@@ -90,16 +89,39 @@ expression_projection_parameters_plot <- reactive({
   )
   if (selected_projection %in% availableProjections()) {
     is_trajectory <- FALSE
-    range_data <- viewerProjectionFirstFrameCoordinates(selected_projection)
-    n_dimensions <- ncol(range_data)
+    projection_resource <- viewerProjectionAsset(
+      selected_projection,
+      expression_projection_cells_to_show()
+    )
+    if (is.list(projection_resource)) {
+      n_dimensions <- as.integer(projection_resource$dimensions)
+      x_range <- if (length(projection_resource$x_range) == 2L) {
+        projection_resource$x_range
+      } else {
+        list()
+      }
+      y_range <- if (length(projection_resource$y_range) == 2L) {
+        projection_resource$y_range
+      } else {
+        list()
+      }
+    } else {
+      range_data <- viewerProjectionFirstFrameCoordinates(selected_projection)
+      n_dimensions <- ncol(range_data)
+      XYranges <- getXYranges(range_data)
+      x_range <- c(XYranges$x$min, XYranges$x$max)
+      y_range <- c(XYranges$y$min, XYranges$y$max)
+    }
   } else {
     is_trajectory <- TRUE
     # currently, only trajectories with 2 dimensions are supported
     n_dimensions <- 2
     selection <- strsplit(selected_projection, split = " // ")[[1]]
     range_data <- getTrajectory(selection[[1]], selection[[2]])[["meta"]]
+    XYranges <- getXYranges(range_data)
+    x_range <- c(XYranges$x$min, XYranges$x$max)
+    y_range <- c(XYranges$y$min, XYranges$y$max)
   }
-  XYranges <- getXYranges(range_data)
   display <- current_page_display_defaults("gene")
   parameters <- list(
     projection = selected_projection,
@@ -119,8 +141,8 @@ expression_projection_parameters_plot <- reactive({
       isolate(input[["expression_projection_keep_square"]]) %||%
         display$keep_square
     ),
-    x_range = c(XYranges$x$min, XYranges$x$max),
-    y_range = c(XYranges$y$min, XYranges$y$max),
+    x_range = x_range,
+    y_range = y_range,
     hover_info = preferences[["show_hover_info_in_projections"]]
   )
   return(parameters)

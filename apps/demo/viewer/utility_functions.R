@@ -17,6 +17,19 @@ viewerUploadPath <- function(input_file, options) {
   datapath
 }
 
+## Page named by a `?page=<id>` link, or NULL. Ids are the `initial_page`
+## ids; an unknown, repeated or empty value is ignored rather than guessed.
+viewerPageFromQuery <- function(search, page_ids) {
+  if (!is.character(search) || length(search) != 1L || is.na(search)) {
+    return(NULL)
+  }
+  page <- shiny::parseQueryString(search)[["page"]]
+  if (!is.character(page) || length(page) != 1L || !page %in% page_ids) {
+    return(NULL)
+  }
+  page
+}
+
 viewerInitialPageDecision <- function(
   initial_tab,
   tab_name,
@@ -354,7 +367,10 @@ viewerColourGroupChoices <- function(
   )
 }
 
+## The size, opacity and share of cells a page starts with: the author's
+## options, else points of size 4.
 viewerScatterDefaults <- function(options, dataset = NULL, page = NULL) {
+  default_size <- 4
   resolve <- function(key, fallback, minimum, maximum) {
     value <- options[[key]]
     if (!is.null(dataset) && !is.null(names(value))) {
@@ -374,7 +390,7 @@ viewerScatterDefaults <- function(options, dataset = NULL, page = NULL) {
     }
   }
   defaults <- list(
-    point_size = resolve("point_size", 5, 1, 20),
+    point_size = resolve("point_size", default_size, 1, 20),
     point_opacity = resolve("point_opacity", 1, 0.1, 1),
     percentage_cells_to_show = resolve(
       "percentage_cells_to_show",
@@ -388,7 +404,7 @@ viewerScatterDefaults <- function(options, dataset = NULL, page = NULL) {
     return(defaults)
   }
   list(
-    point_size = resolve("spatial_point_size", 5, 1, 20),
+    point_size = resolve("spatial_point_size", default_size, 1, 20),
     point_opacity = resolve("spatial_point_opacity", 1, 0.1, 1),
     percentage_cells_to_show = resolve(
       "spatial_percentage_cells_to_show",
@@ -426,6 +442,21 @@ spatialImagePreset <- function(options, dataset, spatial_name, image_label) {
   setting <- options[["spatial_image_settings"]][[dataset]][[spatial_name]][[
     image_label
   ]]
+  spatialImageSettingPreset(setting)
+}
+
+## The drawing preset of one per-image setting (offset_x ... image_opacity).
+spatialImageSettingPreset <- function(setting) {
+  defaults <- list(
+    offsetX = 0,
+    offsetY = 0,
+    scaleX = 1,
+    scaleY = 1,
+    flipX = FALSE,
+    flipY = FALSE,
+    rotation = 0,
+    opacity = 1
+  )
   if (!is.list(setting)) {
     return(defaults)
   }
@@ -458,6 +489,11 @@ spatialImagePreset <- function(options, dataset, spatial_name, image_label) {
 spatialEmbeddedImagePreset <- function(preset, alignment) {
   if (!is.list(alignment)) {
     return(preset)
+  }
+  ## The Builder's "embedded" storage keeps the picture as uploaded and the
+  ## alignment as the same live settings an external image gets.
+  if (identical(alignment[["geometry"]], "live")) {
+    return(spatialImageSettingPreset(alignment[["viewer_setting"]]))
   }
   number <- function(key, fallback) {
     value <- suppressWarnings(as.numeric(alignment[[key]]))
@@ -660,13 +696,25 @@ cachePlot <- function(x, ...) {
 }
 
 ## Return the first complete reactive value immediately; debounce only later
-## invalidations caused by interactive controls.
+## invalidations caused by interactive controls, and of those only the ones
+## that follow another within `millis`.
 ##
 ## shiny::debounce() evaluates its source eagerly on every invalidation, so a
 ## page-owned `reactive` should req() its page itself. Pass the same predicate
 ## as `active`: returning to the page then reads the source immediately instead
 ## of first replaying the value held from before the page was left.
 debounceAfterFirst <- function(reactive, millis, active = NULL) {
+  ## The clock shiny::debounce() reads: the session's own, so that the quiet
+  ## spell below is measured on the same time as the debounce delay (a test
+  ## moves it with session$elapse()), and the system clock without a session.
+  domain <- shiny::getDefaultReactiveDomain()
+  now_ms <- function() {
+    if (!is.null(domain) && is.function(domain$.now)) {
+      domain$.now()
+    } else {
+      as.numeric(Sys.time()) * 1000
+    }
+  }
   initialized <- FALSE
   current <- NULL
   revision <- shiny::reactiveVal(0L)
@@ -688,18 +736,53 @@ debounceAfterFirst <- function(reactive, millis, active = NULL) {
     if (!initialized) {
       current <<- reactive()
       initialized <<- TRUE
-      delayed <- shiny::debounce(reactive, millis)
-      shiny::observeEvent(
-        delayed(),
-        {
-          next_value <- delayed()
-          if (!identical(current, next_value)) {
-            current <<- next_value
-            revision(shiny::isolate(revision()) + 1L)
-          }
-        },
-        ignoreInit = TRUE
-      )
+      publish <- function(next_value) {
+        if (!identical(current, next_value)) {
+          current <<- next_value
+          revision(shiny::isolate(revision()) + 1L)
+        }
+      }
+      ## A change after `millis` without one (a click: another colour, a
+      ## section) is taken at once; one that follows another sooner (a slider
+      ## dragged, controls redrawn by the first change) waits for the burst to
+      ## settle, and its last value is taken then.
+      last_change <- now_ms()
+      first_run <- TRUE
+      pending <- shiny::reactiveVal(FALSE)
+      pending_value <- NULL
+      shiny::observeEvent(reactive(), {
+        next_value <- reactive()
+        ## Its first run sees the value taken above, unless it changed since.
+        if (first_run && identical(current, next_value)) {
+          first_run <<- FALSE
+          return()
+        }
+        first_run <<- FALSE
+        now <- now_ms()
+        quiet <- now - last_change >= millis
+        ## A return to the value on show is a change too: it extends the burst.
+        last_change <<- now
+        if (quiet) {
+          pending_value <<- NULL
+          pending(FALSE)
+          publish(next_value)
+        } else {
+          pending_value <<- next_value
+          pending(TRUE)
+        }
+      })
+      shiny::observe({
+        shiny::req(isTRUE(pending()))
+        elapsed <- now_ms() - last_change
+        if (elapsed >= millis) {
+          val <- pending_value
+          pending_value <<- NULL
+          pending(FALSE)
+          publish(val)
+        } else {
+          shiny::invalidateLater(max(1, ceiling(millis - elapsed)))
+        }
+      })
     }
     current
   })
@@ -735,20 +818,43 @@ viewerPublishChanged <- function(state, value) {
 ## first frame then need not wait for the controls to reach the browser and
 ## back, and the binding of an equal value invalidates nothing. Bound inputs
 ## keep their value even when it is NULL (a cleared multi-select), so presence
-## in `input` separates "not yet bound" from "none".
+## in `input` separates "not yet bound" from "none". A default that cannot be
+## computed (data not read yet, a table that fails to read) is no value: the
+## output that reads the data shows the error, not the session.
 viewerControlValue <- function(input, id, default) {
   value <- shiny::reactiveVal(NULL)
   shiny::observe(
     {
       current <- input[[id]]
       if (is.null(current) && !id %in% shiny::isolate(names(input))) {
-        current <- default()
+        current <- tryCatch(default(), error = function(error) NULL)
       }
       viewerPublishChanged(value, current)
     },
     priority = 1000
   )
   value
+}
+
+## An output whose package is loaded when the output first renders, not when
+## the page's code defines it. `make` returns the real render function
+## (DT::renderDataTable(...), plotly::renderPlotly(...)): defining one of those
+## loads DT or plotly (with htmlwidgets, crosstalk, ggplot2, data.table ...),
+## 0.1 to 1 s of the turn a page is opened in, for a table or plot the first
+## view mostly does not show. Not for an output with bindCache(): its cache
+## needs the real function's hooks when it is bound (see ir_define_with_tab()).
+viewerLazyRender <- function(make) {
+  real <- NULL
+  shiny::markRenderFunction(
+    uiFunc = function(...) NULL,
+    renderFunc = function(...) {
+      if (is.null(real)) {
+        real <<- make()
+      }
+      real(...)
+    },
+    cacheHint = list(lazy = body(make))
+  )
 }
 
 ## A slider bounded by one preference's min/max/step limits.
@@ -779,7 +885,13 @@ viewerOutputTab <- function(ids) {
     ir_ = "immune_repertoire",
     trajectory_ = "trajectory",
     trekker_ = "trekker",
-    hla_ = "hla_tcr_motifs"
+    hla_ = "hla_tcr_motifs",
+    marker_genes_ = "markerGenes",
+    enriched_pathways_ = "enrichedPathways",
+    most_expressed_genes_ = "mostExpressedGenes",
+    extra_material_ = "extra_material",
+    gene_info = "geneIdConversion",
+    color_assignments_ = "color_management"
   )
   vapply(
     ids,
@@ -951,6 +1063,23 @@ viewerTrajectoryCellIndex <- function(trajectory, method, name) {
   as.integer(index)
 }
 
+## Whether a group filter's `value` was chosen for another data set. Shiny
+## keeps an input's last value after its control is removed, so right after a
+## data set switch the server still reads the previous data set's selection
+## until the control is drawn again with this data set's levels. Such a value
+## names a level this group does not have; it must not filter, or the first
+## frame of the new data set can be empty.
+viewerGroupFilterStale <- function(value, group) {
+  if (is.null(value)) {
+    return(FALSE)
+  }
+  levels <- tryCatch(
+    as.character(getGroupLevels(group)),
+    error = function(error_condition) character()
+  )
+  length(levels) > 0L && !all(as.character(value) %in% levels)
+}
+
 ## The group filters of `prefix` that leave cells out: group -> allowed levels.
 viewerProjectionGroupFilters <- function(prefix, metadata = getMetaData()) {
   groups <- getGroups()
@@ -976,6 +1105,8 @@ viewerProjectionGroupFilters <- function(prefix, metadata = getMetaData()) {
         } else {
           getGroupLevels(group)
         }
+      } else if (viewerGroupFilterStale(value, group)) {
+        getGroupLevels(group)
       } else {
         value
       }
@@ -1169,11 +1300,18 @@ viewerProjectionSubsetRows <- function(
   indices,
   columns = colnames(table)
 ) {
-  if (is.null(columns)) {
-    columns <- colnames(table)
+  if (!is.null(columns) && !identical(columns, colnames(table))) {
+    table <- table[, columns, drop = FALSE]
   }
-  table <- table[, columns, drop = FALSE]
-  if (identical(indices, seq_len(nrow(table)))) {
+  n <- nrow(table)
+  if (
+    is.integer(indices) &&
+      length(indices) == n &&
+      (n == 0L ||
+        (indices[[1L]] == 1L &&
+          indices[[n]] == n &&
+          !is.unsorted(indices, strictly = TRUE)))
+  ) {
     return(table)
   }
   table[indices, , drop = FALSE]
@@ -1250,8 +1388,11 @@ viewerH5ExpressionMean <- function(data_set, cells, genes) {
   ) {
     return(NULL)
   }
-  ## Every cell: add each gene's non-zero cells into one vector, not a dense
-  ## row per gene (twelve genes on a million cells: 12 vectors of 8 MB).
+  ## Every cell: accumulate directly in a local vector (no closure `<<-`
+  ## copy-on-modify) and without holding a dense row per gene.
+  if (is.null(cells) && is.function(rows$mean_sparse)) {
+    return(rows$mean_sparse(genes))
+  }
   if (is.null(cells) && is.function(rows$each_sparse)) {
     total <- numeric(rows$n_cells())
     found <- rows$each_sparse(genes, function(i, entries) {
@@ -1621,6 +1762,27 @@ cv_wire_pack_message <- function(message, min_length = 4096L) {
 ## later render with the same cells lets the browser reuse those barcodes.
 .cerebro_cell_view_aux_served <- new.env(parent = emptyenv())
 
+## Continuous colours as the sparse packet the browser expands
+## (hydrateColorPacket() in cell_views.js): the cells whose value is not 0
+## (missing and infinite values included) and their values, in double
+## precision. NULL for fewer than 4096 values, or when at least `max_density`
+## of the cells have a value: the dense vector is then no larger.
+cerebroSparseColorPacket <- function(values, max_density = 0.5) {
+  if (!is.numeric(values) || length(values) < 4096L) {
+    return(NULL)
+  }
+  present <- which(is.na(values) | !is.finite(values) | values != 0)
+  if (length(present) >= length(values) * max_density) {
+    return(NULL)
+  }
+  list(
+    protocol = "sparse-f64-v1",
+    length = length(values),
+    index = as.integer(present - 1L),
+    color = unname(values[present])
+  )
+}
+
 ## With a cell-name resource, `cell_rows` (canonical rows of the points) are
 ## sent instead of `cell_barcodes`, and the browser looks the names up.
 ## Contiguous 0-based rows as list(kind = "range", start, length), else NULL.
@@ -1642,7 +1804,8 @@ cerebroCellViewDeferredAux <- function(
   hover = FALSE,
   names_resource = NULL,
   cell_rows = NULL,
-  keys = TRUE
+  keys = TRUE,
+  frame_rows = NULL
 ) {
   grouped <- is.list(selection_rows)
   reorder <- function(values) {
@@ -1667,9 +1830,18 @@ cerebroCellViewDeferredAux <- function(
     index <- reorder(as.integer(cell_rows) - 1L)
     list(
       ## Contiguous rows (every cell of a projection or trajectory in order)
-      ## travel as their range, not as a million integers.
+      ## travel as their range, not as a million integers; rows the browser
+      ## holds as the frame's Viewer Pack subset (`frame_rows`) as a mark.
       selection_index = if (!grouped) {
-        cerebroRowRange(index) %||% index
+        cerebroRowRange(index) %||%
+          if (
+            !is.null(frame_rows) &&
+              identical(as.integer(unclass(index)), as.integer(frame_rows))
+          ) {
+            list(kind = "frame_subset", length = length(index))
+          } else {
+            index
+          }
       } else {
         index
       },
@@ -1744,7 +1916,10 @@ cerebroCellViewRecolor <- function(
     "color_cache_key",
     "packed_rgb",
     "packed_rgb_cache_keys",
-    "zero_color"
+    "zero_color",
+    ## A Spatial grid coloured by a group
+    "group_code",
+    "canonical_group"
   )
   message$data <- message$data[intersect(fields, names(message$data))]
   session$sendBinaryMessage(
@@ -1880,7 +2055,7 @@ cerebroFeedbackControls <- function(id, input, overrides = list()) {
     id,
     overview_projection = "^overview_projection_(to_display|point_color|point_size|point_opacity|point_border|group_labels|keep_square|percentage_cells_to_show|group_filter_.+)$",
     expression_projection = "^expression_projection_(to_display|point_size|point_opacity|point_border|group_labels|keep_square|percentage_cells_to_show|group_filter_.+)$",
-    spatial_projection = "^spatial_projection_(to_display|plot_type|point_color|point_size|point_opacity|group_labels|point_border|keep_square|percentage_cells_to_show|feature_to_display|coexpr_[rgb]|show_region_outlines|background_image|group_filter_.+)$",
+    spatial_projection = "^spatial_projection_(to_display|plot_type|point_color|point_size|point_opacity|group_labels|point_border|picture_outline|keep_square|percentage_cells_to_show|feature_to_display|coexpr_[rgb]|rgb_layout|show_region_outlines|background_image|group_filter_.+)$",
     trajectory_projection = "^trajectory_(selected_method|selected_name|point_color|point_size|point_opacity|projection_group_labels|projection_point_border|projection_keep_square|percentage_cells_to_show|projection_group_filter_.+)$",
     hla_motif_network = "^hla_(chain|scope|color_by|color_allele|pair_allele_i|pair_allele_ii|min_nodes|by_v|show_isolated|node_scale|legend_mode|group_filter_.+)$",
     "a^"
@@ -2024,9 +2199,30 @@ cerebroCellViewRender <- function(
   } else if (is.function(deferred_aux)) {
     auxiliary <- deferred_aux()
     message$data$selection_key <- auxiliary$selection_key
+    ## With the cell-name file the cells come as canonical rows, not names: the
+    ## frame carries the rows and the file, and the browser resolves the names
+    ## before it draws (resolveFrameCellNames() in cell_views.js). Without them
+    ## the frame would have no cells (the split Spatial panels drew none).
+    if (
+      is.null(auxiliary$selection_key) &&
+        !is.null(auxiliary$selection_index) &&
+        is.list(auxiliary$cell_names_resource)
+    ) {
+      message$data$selection_index <- auxiliary$selection_index
+      message$data$cell_names_resource <- auxiliary$cell_names_resource
+    }
     message$hover <- auxiliary$hover
   }
 
+  ## The first frame of a session is the page's default view: a running Viewer
+  ## keeps what a later page needs to preview it before its own session starts
+  ## (viewer_first_view_capture() in shiny_server.R).
+  if (
+    identical(message$render_token, 1) &&
+      exists("viewer_first_view_capture", mode = "function")
+  ) {
+    viewer_first_view_capture(message)
+  }
   session$sendBinaryMessage("cell_view_binary", cv_wire_pack_message(message))
 
   if (progressive) {
@@ -2059,28 +2255,6 @@ cerebroCellViewRender <- function(
   invisible(message$render_token)
 }
 
-cerebroCellViewBackground <- function(
-  id,
-  values,
-  dataset_context,
-  background_identity = NULL
-) {
-  dataset_context <- viewerDatasetContext(
-    dataset_context[["epoch"]],
-    dataset_context[["dataset_key"]],
-    dataset_context[["generation"]]
-  )
-  session$sendCustomMessage(
-    "cell_view_background",
-    list(
-      id = id,
-      values = values,
-      dataset_context = dataset_context,
-      background_identity = background_identity
-    )
-  )
-}
-
 cerebroCellViewScatterPayload <- function(
   coordinates,
   color,
@@ -2102,7 +2276,8 @@ cerebroCellViewScatterPayload <- function(
   space_label = NULL,
   cell_count = NULL,
   coordinate_resource = NULL,
-  categorical_resource = NULL
+  categorical_resource = NULL,
+  picture_outline = TRUE
 ) {
   dimensions <- if (as.integer(n_dimensions) == 3L) 3L else 2L
   resource_coordinates <- is.list(coordinate_resource) &&
@@ -2165,7 +2340,8 @@ cerebroCellViewScatterPayload <- function(
       draw_border = isTRUE(
         suppressWarnings(as.numeric(point_line[["width"]])) > 0
       ),
-      keep_square = isTRUE(keep_square)
+      keep_square = isTRUE(keep_square),
+      picture_outline = !isFALSE(picture_outline)
     )
   )
   if (!is.null(space_label)) {
@@ -2577,12 +2753,14 @@ cerebroSelectionSummary <- function(
         ),
         shiny::tags$span(
           class = "cerebro-selection-composition-value",
-          paste0(
-            formatC(count, format = "f", big.mark = ",", digits = 0),
-            " · ",
-            round(percent),
-            "%"
-          )
+          shiny::tags$span(
+            class = "cerebro-selection-composition-count",
+            paste0(
+              formatC(count, format = "f", big.mark = ",", digits = 0),
+              " · "
+            )
+          ),
+          paste0(round(percent), "%")
         )
       )
     })
@@ -2607,7 +2785,13 @@ cerebroSelectionSummary <- function(
           formatC(n_selected, format = "f", big.mark = ",", digits = 0),
           " / ",
           formatC(total, format = "f", big.mark = ",", digits = 0)
-        ))
+        )),
+        shiny::tags$button(
+          type = "button",
+          class = "cerebro-selection-composition-toggle",
+          `aria-label` = "Collapse or expand the composition card",
+          title = "Collapse / expand"
+        )
       ),
       shiny::tags$div(
         class = "cerebro-selection-composition-sub",
@@ -2679,33 +2863,66 @@ cerebroSelectionSummary <- function(
 ## Functions to find columns of specific type (for automatic formatting).
 ##----------------------------------------------------------------------------##
 findColumnsInteger <- function(df, columns_to_test) {
-  columns_indices <- c()
+  columns_indices <- integer()
   for (i in columns_to_test) {
+    values <- df[[i]]
+    if (anyNA(values) || !is.numeric(values)) {
+      next
+    }
     if (
-      any(is.na(df[[i]])) == FALSE &&
-        is.numeric(df[[i]]) &&
-        all.equal(df[[i]], as.integer(df[[i]]), check.attributes = FALSE) ==
-          TRUE
+      is.integer(values) ||
+        isTRUE(all.equal(values, as.integer(values), check.attributes = FALSE))
     ) {
       columns_indices <- c(columns_indices, i)
     }
   }
-  return(columns_indices)
+  columns_indices
 }
 
 ## Numeric columns without NA whose name matches `pattern` and whose values lie
 ## within [lower, upper].
 findColumnsMatching <- function(df, pattern, lower = -Inf, upper = Inf) {
-  which(vapply(
-    seq_along(df),
+  candidates <- which(grepl(pattern, colnames(df), ignore.case = TRUE))
+  if (!length(candidates)) {
+    return(integer())
+  }
+  candidates[vapply(
+    candidates,
     function(i) {
       values <- df[[i]]
-      grepl(colnames(df)[i], pattern = pattern, ignore.case = TRUE) &&
-        !anyNA(values) &&
+      !anyNA(values) &&
         is.numeric(values) &&
         all(values >= lower & values <= upper)
     },
     logical(1)
+  )]
+}
+
+## Vectorized equivalent of DT::styleInterval() for finite numeric cuts and
+## pre-quoted CSS colour strings. Avoids DT:::jsValues()'s 200+ per-element
+## jsonlite::toJSON() calls and O(n^2) string concatenation per numeric column.
+.prettifyStyleInterval <- function(cuts, quoted_values) {
+  n <- length(cuts)
+  if (n != length(quoted_values) - 1L) {
+    stop("length(cuts) must be equal to length(values) - 1")
+  }
+  if (n == 0L) {
+    return(quoted_values)
+  }
+  ## 15 significant digits: every double keeps its own cut point (6 would merge
+  ## the steps of large values in a narrow range, as DT::styleInterval() does not).
+  cut_tokens <- sprintf("%.15g", cuts)
+  DT::JS(paste0(
+    "isNaN(parseFloat(value)) ? '' : ",
+    paste0(
+      "value <= ",
+      cut_tokens,
+      " ? ",
+      quoted_values[seq_len(n)],
+      " : ",
+      collapse = ""
+    ),
+    quoted_values[[n + 1L]]
   ))
 }
 
@@ -2833,7 +3050,7 @@ prettifyTable <- function(
       length(columns_character) >= 1
   ) {
     for (i in columns_character) {
-      if (max(stringr::str_length(table[[i]]), na.rm = TRUE) > 200) {
+      if (max(nchar(table[[i]], allowNA = TRUE), na.rm = TRUE) > 200) {
         columns_with_long_content <- c(columns_with_long_content, i)
       }
     }
@@ -2959,22 +3176,33 @@ prettifyTable <- function(
         "}"
       )
     )
-  ) %>%
-    DT::formatStyle(
-      columns = c(columns_character),
-      textAlign = 'left',
-      "white-space" = "nowrap"
-    ) %>%
-    DT::formatStyle(
-      columns = c(columns_factor, columns_logical),
-      textAlign = 'center',
-      "white-space" = "nowrap"
-    ) %>%
-    DT::formatStyle(
-      columns = c(columns_numeric, columns_p_value),
-      textAlign = 'right',
-      "white-space" = "nowrap"
-    )
+  )
+  if (length(columns_character)) {
+    table <- table %>%
+      DT::formatStyle(
+        columns = columns_character,
+        textAlign = 'left',
+        "white-space" = "nowrap"
+      )
+  }
+  center_columns <- c(columns_factor, columns_logical)
+  if (length(center_columns)) {
+    table <- table %>%
+      DT::formatStyle(
+        columns = center_columns,
+        textAlign = 'center',
+        "white-space" = "nowrap"
+      )
+  }
+  right_columns <- c(columns_numeric, columns_p_value)
+  if (length(right_columns)) {
+    table <- table %>%
+      DT::formatStyle(
+        columns = right_columns,
+        textAlign = 'right',
+        "white-space" = "nowrap"
+      )
+  }
 
   # show cellular barcodes in monospace font
   if ('cell_barcode' %in% colnames(table_original)) {
@@ -3043,8 +3271,13 @@ prettifyTable <- function(
     down_col <- if (is.null(chart_theme)) "#c05b5b" else chart_theme$down
 
     ## 101-step white-to-accent background over each column's own range.
+    ramp_colors_js <- paste0(
+      '"',
+      grDevices::colorRampPalette(colors = c('white', ramp_hi))(102L),
+      '"'
+    )
     ramp <- function(table, columns) {
-      if (nrow(table_original) <= 1) {
+      if (nrow(table_original) <= 1 || !length(columns)) {
         return(table)
       }
       for (i in columns) {
@@ -3060,9 +3293,9 @@ prettifyTable <- function(
           table <- table %>%
             DT::formatStyle(
               columns = i,
-              backgroundColor = DT::styleInterval(
+              backgroundColor = .prettifyStyleInterval(
                 seq(range[1], range[2], (range[2] - range[1]) / 100),
-                colorRampPalette(colors = c('white', ramp_hi))(102)
+                ramp_colors_js
               )
             )
         }
@@ -3225,17 +3458,21 @@ formatTableAB <- function(
   }
 
   if (identical(mode, "wide")) {
-    counts <- tidyr::pivot_wider(
-      counts,
-      id_cols = dplyr::all_of(c(groupA, "total_cell_count")),
-      names_from = dplyr::all_of(groupB),
-      values_from = "count",
-      values_fill = 0
-    ) %>%
-      dplyr::select(
-        dplyr::all_of(c(groupA, "total_cell_count")),
-        dplyr::any_of(levels_group_b)
-      )
+    ## One row per groupA level (in order of appearance), one column per
+    ## groupB level present, in levels_group_b order; absent pairs are 0.
+    id_cols <- c(groupA, "total_cell_count")
+    row_key <- paste(counts[[groupA]], counts[["total_cell_count"]], sep = "\r")
+    first <- !duplicated(row_key)
+    wide <- counts[first, id_cols, drop = FALSE]
+    rownames(wide) <- NULL
+    values_b <- as.character(counts[[groupB]])
+    for (level in intersect(levels_group_b, unique(values_b))) {
+      at <- values_b == level
+      value <- counts[["count"]][at][match(row_key[first], row_key[at])]
+      value[is.na(value)] <- if (is.integer(value)) 0L else 0
+      wide[[level]] <- value
+    }
+    counts <- dplyr::as_tibble(wide)
     ## cell cycle phases in their natural order
     if (all(c("G1", "G2M", "S") %in% colnames(counts))) {
       counts <- counts %>%
@@ -3404,14 +3641,13 @@ randomlySubsetCells <- function(table, percentage) {
   ## check if subsetting is necessary
   ## ... percentage is less than 100
   if (percentage < 100) {
-    ## calculate how many cells should be left after subsetting
-    size_of_subset <- ceiling(percentage / 100 * nrow(table))
-    ## get IDs of all cells
-    cell_ids <- rownames(table)
-    ## subset cell IDs
-    subset_of_cell_ids <- cell_ids[sample(seq_along(cell_ids), size_of_subset)]
-    ## subset table and return
-    return(table[subset_of_cell_ids, ])
+    n <- nrow(table)
+    if (n == 0L) {
+      return(table)
+    }
+    size_of_subset <- min(n, as.integer(ceiling(percentage / 100 * n)))
+    ## Integer index subsetting avoids materializing and hashing 1.3M rownames.
+    return(table[sample.int(n, size_of_subset), , drop = FALSE])
     ## ... percentage is 100 -> no subsetting needed
   } else {
     ## return original table
@@ -3569,7 +3805,7 @@ getGroupLevels <- function(group) {
   }
   if (
     is.list(schema) &&
-      isTRUE(schema$version %in% c(3L, 4L)) &&
+      isTRUE(schema$version %in% .runtimeThinSchemaVersions) &&
       is.integer(schema$n_cells) &&
       length(schema$n_cells) == 1L &&
       !is.na(schema$n_cells)
@@ -4049,60 +4285,92 @@ get_or_load_crb <- function(
 .h5ExpressionRows <- function(sidecar, verify) {
   state <- new.env(parent = emptyenv())
   prepare <- function() {
+    verify()
     if (is.null(state$genes)) {
-      verify()
       state$n_cells <- .runtimeH5CellCount(sidecar)
       state$genes <- .runtimeH5Names(sidecar, "barcodes")
     }
   }
-  ## The non-zero cells (1-based `index`) and `value`s of genes, one file
-  ## and dataset open for all of them (h5read opens the file for every
-  ## array: 3 x 12 times for twelve genes). `visit(i, entries)` gets the i-th
-  ## gene's entries. FALSE, with nothing read, when the file lacks a gene.
+  ## Opens the file and its TENx arrays once and calls `use(read)`, where
+  ## `read(column)` returns the non-zero cells (1-based `index`) and `value`s
+  ## of the gene in that column (h5read opens the file for every array: 3 x 12
+  ## times for twelve genes). Everything is closed when `use()` returns.
+  with_sparse_reader <- function(use) {
+    file <- rhdf5::H5Fopen(sidecar, flags = "H5F_ACC_RDONLY")
+    datasets <- lapply(c("indptr", "indices", "data"), function(name) {
+      rhdf5::H5Dopen(file, paste0("expression/", name))
+    })
+    spaces <- lapply(datasets, rhdf5::H5Dget_space)
+    on.exit({
+      for (space in spaces) {
+        rhdf5::H5Sclose(space)
+      }
+      for (dataset in datasets) {
+        rhdf5::H5Dclose(dataset)
+      }
+      rhdf5::H5Fclose(file)
+    })
+    use_int_index <- is.finite(state$n_cells) &&
+      state$n_cells < .Machine$integer.max
+    slice <- function(slot, start, count, as_int = FALSE) {
+      space <- spaces[[slot]]
+      rhdf5::H5Sselect_hyperslab(space, start = start, count = count)
+      memory <- rhdf5::H5Screate_simple(count)
+      on.exit(rhdf5::H5Sclose(memory), add = TRUE)
+      as.vector(rhdf5::H5Dread(
+        datasets[[slot]],
+        h5spaceFile = space,
+        h5spaceMem = memory,
+        bit64conversion = if (as_int) "int" else "double"
+      ))
+    }
+    read <- function(column) {
+      bounds <- slice(1L, column, 2L)
+      count <- bounds[[2L]] - bounds[[1L]]
+      if (count <= 0) {
+        return(list(index = integer(), value = numeric()))
+      }
+      start <- bounds[[1L]] + 1
+      idx <- slice(2L, start, count, as_int = use_int_index)
+      list(
+        index = if (is.integer(idx)) idx + 1L else idx + 1,
+        value = slice(3L, start, count)
+      )
+    }
+    use(read)
+  }
+  ## `visit(i, entries)` gets the i-th gene's entries. FALSE, with nothing
+  ## read, when the file lacks a gene.
   each_sparse <- function(genes, visit) {
     prepare()
     columns <- match(genes, state$genes)
     if (anyNA(columns)) {
       return(FALSE)
     }
-    file <- rhdf5::H5Fopen(sidecar, flags = "H5F_ACC_RDONLY")
-    datasets <- lapply(c("indptr", "indices", "data"), function(name) {
-      rhdf5::H5Dopen(file, paste0("expression/", name))
-    })
-    on.exit({
-      for (dataset in datasets) {
-        rhdf5::H5Dclose(dataset)
+    with_sparse_reader(function(read) {
+      for (i in seq_along(columns)) {
+        visit(i, read(columns[[i]]))
       }
-      rhdf5::H5Fclose(file)
     })
-    slice <- function(dataset, start, count) {
-      space <- rhdf5::H5Dget_space(dataset)
-      on.exit(rhdf5::H5Sclose(space), add = TRUE)
-      rhdf5::H5Sselect_hyperslab(space, start = start, count = count)
-      memory <- rhdf5::H5Screate_simple(count)
-      on.exit(rhdf5::H5Sclose(memory), add = TRUE)
-      as.vector(rhdf5::H5Dread(
-        dataset,
-        h5spaceFile = space,
-        h5spaceMem = memory,
-        bit64conversion = "double"
-      ))
-    }
-    for (i in seq_along(columns)) {
-      bounds <- slice(datasets[[1L]], columns[[i]], 2L)
-      count <- bounds[[2L]] - bounds[[1L]]
-      entries <- if (count > 0) {
-        start <- bounds[[1L]] + 1
-        list(
-          index = slice(datasets[[2L]], start, count) + 1,
-          value = slice(datasets[[3L]], start, count)
-        )
-      } else {
-        list(index = integer(), value = numeric())
-      }
-      visit(i, entries)
-    }
     TRUE
+  }
+  ## The mean of genes over every cell, summed without a dense row per gene.
+  ## NULL when there are no genes or the file lacks one.
+  mean_sparse <- function(genes) {
+    prepare()
+    columns <- match(genes, state$genes)
+    if (anyNA(columns) || !length(columns)) {
+      return(NULL)
+    }
+    with_sparse_reader(function(read) {
+      total <- numeric(state$n_cells)
+      for (column in columns) {
+        entries <- read(column)
+        index <- entries$index
+        total[index] <- total[index] + entries$value
+      }
+      total / length(columns)
+    })
   }
   list(
     n_cells = function() {
@@ -4110,12 +4378,14 @@ get_or_load_crb <- function(
       state$n_cells
     },
     each_sparse = each_sparse,
+    mean_sparse = mean_sparse,
     ## NULL for a gene the file does not have.
     row = function(gene) {
       values <- NULL
       each_sparse(gene, function(i, entries) {
-        values <<- numeric(state$n_cells)
-        values[entries$index] <<- entries$value
+        dense <- numeric(state$n_cells)
+        dense[entries$index] <- entries$value
+        values <<- dense
       })
       values
     }
@@ -4123,20 +4393,26 @@ get_or_load_crb <- function(
 }
 
 .checkThinCrbCells <- function(cells, schema, crb_path) {
-  if (
-    !identical(
-      rlang::hash(enc2utf8(as.character(cells))),
-      schema$cell_names_hash
-    )
-  ) {
-    stop(
-      "The H5 cell names do not match CRB '",
-      basename(crb_path),
-      "'.",
-      call. = FALSE
-    )
-  }
-  invisible(cells)
+  ## Every Viewer expression path (direct H5 rows, R6 matrix/mean accessors,
+  ## and deferred metadata hydration) passes here. Abort only this reactive,
+  ## not the session; package and non-reactive reads still raise the hard error.
+  tryCatch(
+    .runtimeCheckCellNames(cells, schema, crb_path),
+    cerebro_cell_names_mismatch = function(error) {
+      session <- shiny::getDefaultReactiveDomain()
+      if (is.null(session)) {
+        stop(error)
+      }
+      shiny::showNotification(
+        conditionMessage(error),
+        id = "expression-sidecar-mismatch",
+        type = "error",
+        duration = 15,
+        session = session
+      )
+      shiny::req(FALSE)
+    }
+  )
 }
 
 .validateThinCrbShape <- function(metadata, projections, schema) {
@@ -4361,10 +4637,44 @@ get_or_load_crb <- function(
   )
 }
 
-## Verified files are remembered in this function's own environment (the
-## process environment of source_cache.R), keyed by path, size and
-## modification time: each file is hashed once per process until it changes.
-.verifyRuntimeH5Checksum <- function(path, md5, crb_path) {
+## What a verified H5 file is remembered by: path, size, modification time and
+## checksum. `kept` is the file in the user's cache directory that says so to
+## the processes after this one; NULL for a file of the session's temporary
+## directory, which goes with the process.
+.runtimeH5ChecksumRecord <- function(path, md5) {
+  info <- file.info(path, extra_cols = FALSE)
+  full <- normalizePath(path, mustWork = TRUE)
+  modified <- format(as.numeric(info$mtime), digits = 17)
+  key <- paste(full, info$size, modified, md5, sep = "\r")
+  temporary <- startsWith(
+    normalizePath(path, winslash = "/", mustWork = TRUE),
+    paste0(normalizePath(tempdir(), winslash = "/", mustWork = FALSE), "/")
+  )
+  list(
+    key = key,
+    size = info$size,
+    note = c(full, format(info$size, scientific = FALSE), modified, md5),
+    kept = if (!temporary) {
+      file.path(
+        tools::R_user_dir("CerebroNexus", "cache"),
+        "h5-verified",
+        rlang::hash(key)
+      )
+    }
+  )
+}
+
+## Hashing takes 0.9 s for a 234 MB file and grows with the file, and it ran
+## before the first view of every process. A verified file is remembered
+## instead: in this function's own environment (the process environment of
+## source_cache.R) for the process, and in the user's cache directory for the
+## processes after it, until its size or modification time changes.
+##
+## With `defer`, a file that is not known yet is hashed by a background process
+## and the task is returned instead of TRUE: nothing of the file's expression
+## has been read by then, and the call without `defer`, made before the first
+## read, waits for that task rather than hashing a second time.
+.verifyRuntimeH5Checksum <- function(path, md5, crb_path, defer = FALSE) {
   if (is.null(md5)) {
     return(invisible(TRUE))
   }
@@ -4381,19 +4691,70 @@ get_or_load_crb <- function(
   ) {
     stop("The Cerebro expression-backend descriptor is invalid.", call. = FALSE)
   }
-  info <- file.info(path)
-  key <- paste(
-    normalizePath(path, mustWork = TRUE),
-    info$size,
-    format(as.numeric(info$mtime), digits = 17),
-    md5,
-    sep = "\r"
-  )
-  if (isTRUE(get0(key, envir = verified, inherits = FALSE))) {
+  record <- .runtimeH5ChecksumRecord(path, md5)
+  key <- record$key
+  known <- get0(key, envir = verified, inherits = FALSE)
+  if (isTRUE(known)) {
     return(invisible(TRUE))
   }
+  if (!is.null(record$kept) && file.exists(record$kept)) {
+    assign(key, TRUE, envir = verified)
+    return(invisible(TRUE))
+  }
+  if (isTRUE(defer)) {
+    if (is.null(known) && exists(".viewerMirai", mode = "function")) {
+      ## The task ends by itself when no process answers: the time a slow disk
+      ## needs for the file, and half a minute for the process to start.
+      known <- tryCatch(
+        .viewerMirai(
+          {
+            actual <- unname(tools::md5sum(path))
+            if (!is.null(kept) && identical(tolower(actual), tolower(md5))) {
+              try(
+                {
+                  dir.create(
+                    dirname(kept),
+                    recursive = TRUE,
+                    showWarnings = FALSE
+                  )
+                  writeLines(note, kept)
+                },
+                silent = TRUE
+              )
+            }
+            actual
+          },
+          path = path,
+          md5 = md5,
+          kept = record$kept,
+          note = record$note,
+          .timeout = 30000 + ceiling(record$size / 2e4)
+        ),
+        error = function(error) NULL
+      )
+      if (!is.null(known)) {
+        assign(key, known, envir = verified)
+        message(glue::glue(
+          "[{Sys.time()}] Checking the h5 checksum in the background: {path}"
+        ))
+      }
+    }
+    if (inherits(known, "mirai")) {
+      return(invisible(known))
+    }
+  }
   started <- proc.time()[["elapsed"]]
-  actual <- unname(tools::md5sum(path))
+  actual <- if (inherits(known, "mirai")) {
+    mirai::call_mirai(known)$data
+  }
+  if (
+    !is.character(actual) ||
+      length(actual) != 1L ||
+      !grepl("^[[:xdigit:]]{32}$", actual)
+  ) {
+    ## no background process, or one that did not answer
+    actual <- unname(tools::md5sum(path))
+  }
   print(glue::glue(
     "[{Sys.time()}] Verified h5 checksum in ",
     "{round(proc.time()[['elapsed']] - started, 2)} s: {path}"
@@ -4407,6 +4768,15 @@ get_or_load_crb <- function(
     )
   }
   assign(key, TRUE, envir = verified)
+  if (!is.null(record$kept)) {
+    try(
+      {
+        dir.create(dirname(record$kept), recursive = TRUE, showWarnings = FALSE)
+        writeLines(record$note, record$kept)
+      },
+      silent = TRUE
+    )
+  }
   invisible(TRUE)
 }
 
@@ -4464,8 +4834,19 @@ get_or_load_crb <- function(
   }
   ## The CRB records the checksum of the H5 file it was written with (CRBs from
   ## before that record none): a replaced file with the same cell and gene
-  ## names must not be painted as this data set.
-  .verifyRuntimeH5Checksum(loc_abs, obj$expression_backend$md5, crb_path)
+  ## names must not be painted as this data set. A file that is not known yet
+  ## is hashed in the background, and verify_cells() below, which runs before
+  ## every read of its expression, refuses the file once the answer is in; a
+  ## read while the hash still runs does not wait for it.
+  h5_md5 <- obj$expression_backend$md5
+  h5_checksum <- new.env(parent = emptyenv())
+  h5_checksum$task <- .verifyRuntimeH5Checksum(
+    loc_abs,
+    h5_md5,
+    crb_path,
+    defer = TRUE
+  )
+  h5_checksum$verified <- isTRUE(h5_checksum$task)
   cell_names_state <- new.env(parent = emptyenv())
   if (!is.null(crb_schema)) {
     obj <- .deferThinCrbHydration(
@@ -4492,6 +4873,22 @@ get_or_load_crb <- function(
     crb_h5_cell_check_start(loc_abs, crb_schema$cell_names_hash)
   }
   verify_cells <- function() {
+    ## The background hash of a large file takes tens of seconds, and nothing in
+    ## the first read depends on it: a read does not wait for a hash that is
+    ## still running. Every later call looks again, and the first one after the
+    ## hash is done refuses the file if it does not match the CRB.
+    hash_running <- inherits(h5_checksum$task, "mirai") &&
+      mirai::unresolved(h5_checksum$task)
+    if (!isTRUE(h5_checksum$verified) && !hash_running) {
+      tryCatch(
+        .verifyRuntimeH5Checksum(loc_abs, h5_md5, crb_path),
+        error = function(error) {
+          message(glue::glue("[{Sys.time()}] {conditionMessage(error)}"))
+          stop(error)
+        }
+      )
+      h5_checksum$verified <- TRUE
+    }
     if (!is.null(crb_schema) && !isTRUE(cell_names_state$verified)) {
       if (
         process_check &&
@@ -4505,7 +4902,9 @@ get_or_load_crb <- function(
       tryCatch(
         .thinCrbCellNames(cell_names_state, loc_abs, crb_schema, crb_path),
         error = function(error) {
-          message(glue::glue("[{Sys.time()}] {conditionMessage(error)}"))
+          if (!inherits(error, "shiny.silent.error")) {
+            message(glue::glue("[{Sys.time()}] {conditionMessage(error)}"))
+          }
           stop(error)
         }
       )
@@ -4517,13 +4916,23 @@ get_or_load_crb <- function(
   attr(obj, "cerebro_h5_rows") <- .h5ExpressionRows(loc_abs, verify_cells)
   ## Lets optional work wait for the daemon without blocking the session.
   attr(obj, "cerebro_h5_cells_pending") <- function() {
-    process_check &&
-      !isTRUE(cell_names_state$verified) &&
-      crb_h5_cells_pending(loc_abs, crb_schema$cell_names_hash)
+    (!isTRUE(h5_checksum$verified) &&
+      inherits(h5_checksum$task, "mirai") &&
+      mirai::unresolved(h5_checksum$task)) ||
+      (process_check &&
+        !isTRUE(cell_names_state$verified) &&
+        crb_h5_cells_pending(loc_abs, crb_schema$cell_names_hash))
   }
   delayedAssign(
     "expression",
     {
+      ## The attached matrix is read without going through verify_cells()
+      ## again, so it is not handed out before the checksum is in: a file that
+      ## does not match is refused here, however early the matrix is asked for.
+      ## A gene's row (cerebro_h5_rows) does not come this way and does not wait.
+      if (inherits(h5_checksum$task, "mirai")) {
+        mirai::call_mirai(h5_checksum$task)
+      }
       verify_cells()
       message(glue::glue(
         "[{Sys.time()}] Attaching h5 backend (lazy TENxMatrix): {loc_abs}"
@@ -4929,7 +5338,12 @@ availableSpatial <- function() {
 ## image (about a second for large images). Its result depends only on the
 ## loaded object, so keep it per section until data_set() changes.
 .viewer_spatial_data_cache <- new.env(parent = emptyenv())
-getSpatialData <- function(name) {
+## `name_cells = FALSE` is for a caller that reads only the images or the
+## shape: a section of a thin CRB whose rows the Viewer Pack's index states
+## then keeps its metadata rows as row names, and no cell name is read (about
+## 0.17 s for a section of 66,000 cells, the first time in the process). A
+## section named already, or one that cannot be read so, comes as usual.
+getSpatialData <- function(name, name_cells = TRUE) {
   ds <- data_set()
   if (!is_cerebro_dataset(ds)) {
     return(NULL)
@@ -4945,17 +5359,92 @@ getSpatialData <- function(name) {
   if (!is.null(key) && !is.null(cache[[key]])) {
     return(cache[[key]])
   }
+  if (!is.null(key) && !isTRUE(name_cells)) {
+    rows_key <- paste0("rows:", name)
+    if (is.null(cache[[rows_key]])) {
+      by_rows <- viewerSpatialDataByRows(ds, name)
+      if (!is.null(by_rows)) {
+        assign(rows_key, by_rows, envir = cache)
+      }
+    }
+    if (!is.null(cache[[rows_key]])) {
+      return(cache[[rows_key]])
+    }
+  }
   value <- viewerReadSpatialData(ds, name)
   if (!is.null(key) && !is.null(value)) {
     assign(key, value, envir = cache)
   }
   value
 }
+## The section as getSpatialData(name_cells = FALSE) and Linked views' compact
+## scenes read it, without a cell name: the coordinates keep the metadata rows
+## a thin CRB stores as their row names (so `rownames()` of them are row
+## numbers, not cell names). Only for a section whose rows the Viewer Pack's
+## index states the same way; NULL otherwise.
+viewerSpatialDataByRows <- function(crb, nm) {
+  coordinates <- tryCatch(
+    crb$spatial[[nm]][["coordinates"]],
+    error = function(error) NULL
+  )
+  pack <- attr(crb, "cerebro_viewer_pack", exact = TRUE)
+  if (
+    !is.data.frame(coordinates) ||
+      !isTRUE(attr(coordinates, "cerebro_cell_index_rownames", exact = TRUE)) ||
+      !viewerPackCanonical(pack)
+  ) {
+    return(NULL)
+  }
+  stored <- attr(coordinates, "row.names")
+  index <- tryCatch(viewerPackSpatialIndex(pack, nm), error = function(e) NULL)
+  if (
+    !is.integer(stored) ||
+      !identical(index, stored) ||
+      anyNA(stored) ||
+      any(stored < 1L) ||
+      anyDuplicated(stored)
+  ) {
+    return(NULL)
+  }
+  ## The object's getter names the cells of a thin CRB's section from its
+  ## metadata (and an object saved by an older release has no argument to
+  ## stop that): hand it the section without the flag, and put the stored
+  ## section back afterwards.
+  original <- crb$spatial
+  plain <- coordinates
+  attr(plain, "cerebro_cell_index_rownames") <- NULL
+  entry <- original[[nm]]
+  entry[["coordinates"]] <- plain
+  swapped <- original
+  swapped[[nm]] <- entry
+  crb$spatial <- swapped
+  on.exit(crb$spatial <- original, add = TRUE)
+  tryCatch(viewerGetSpatialData(crb, nm), error = function(error) NULL)
+}
 viewerReadSpatialData <- function(ds, name) {
+  ## Rows a thin CRB stores as metadata rows get the Pack's cell names first.
+  viewerPackRestoreSpatialNames(
+    attr(ds, "cerebro_viewer_pack", exact = TRUE),
+    ds,
+    name
+  )
   tryCatch(
-    ds$getSpatialData(name, hydrate_molecules = FALSE),
+    viewerGetSpatialData(ds, name),
     error = function(e) NULL
   )
+}
+
+## A section's spatial record as the Viewer reads it: no molecule table, and
+## the expression left as the CRB's reference to the object's matrix (the
+## Viewer reads genes from that matrix). A CRB written before the reference
+## existed has a getter without `hydrate_expression`.
+viewerGetSpatialData <- function(ds, name) {
+  getter <- ds$getSpatialData
+  if ("hydrate_expression" %in% names(formals(getter))) {
+    getter(name, hydrate_molecules = FALSE, hydrate_expression = FALSE)
+  } else {
+    getter(name, hydrate_molecules = FALSE)
+  }
 }
 
 ## Coordinate-only Spatial consumers run after spatial_projection_parameters_plot
@@ -4968,11 +5457,18 @@ viewerSpatialCoordinates <- function(name) {
   if (!is_cerebro_dataset(ds)) {
     return(NULL)
   }
+  viewerPackRestoreSpatialNames(
+    attr(ds, "cerebro_viewer_pack", exact = TRUE),
+    ds,
+    name
+  )
   coordinates <- tryCatch(
     ds$spatial[[name]][["coordinates"]],
     error = function(error) NULL
   )
+  ## Rows still stored as metadata rows are named by the getter below.
   valid <- is.data.frame(coordinates) &&
+    !isTRUE(attr(coordinates, "cerebro_cell_index_rownames", exact = TRUE)) &&
     all(c("x", "y") %in% colnames(coordinates)) &&
     is.numeric(coordinates[["x"]]) &&
     is.numeric(coordinates[["y"]]) &&
@@ -4993,16 +5489,103 @@ canonicalGeneSelection <- function(selected, genes) {
   selected
 }
 
+## A small LRU memo shared by every browser session of the R process, kept in
+## `.viewer_process_memo_store` (shiny_server.R), which is emptied when the
+## last session ends. Sourced on its own (unit tests), it keeps a store of
+## its own.
+viewerProcessMemo <- function(slot, limit = 4L) {
+  store <- get0(".viewer_process_memo_store", inherits = TRUE)
+  if (!is.environment(store)) {
+    store <- new.env(parent = emptyenv())
+  }
+  state <- store[[slot]]
+  if (!is.environment(state)) {
+    state <- new.env(parent = emptyenv())
+    state$entries <- list()
+    store[[slot]] <- state
+  }
+  function(key, compute) {
+    for (i in seq_along(state$entries)) {
+      if (identical(state$entries[[i]]$key, key)) {
+        entry <- state$entries[[i]]
+        if (i > 1L) {
+          state$entries <- c(list(entry), state$entries[-i])
+        }
+        return(entry$value)
+      }
+    }
+    value <- compute()
+    state$entries <- c(
+      list(list(key = key, value = value)),
+      utils::head(state$entries, max(0L, as.integer(limit) - 1L))
+    )
+    value
+  }
+}
+
+## Drops every entry of the process memos (shiny_server.R, when the last
+## session ends). The slots stay, so a memo made earlier keeps working.
+viewerProcessMemoClear <- function(
+  store = get0(".viewer_process_memo_store", inherits = TRUE)
+) {
+  if (!is.environment(store)) {
+    return(invisible(NULL))
+  }
+  for (slot in ls(store, all.names = TRUE)) {
+    state <- store[[slot]]
+    if (is.environment(state)) {
+      state$entries <- list()
+    }
+  }
+  invisible(NULL)
+}
+
+## The key of a data set read from a file: its path, size and modification
+## time, so a changed or replaced file gets new entries. NULL for a data set
+## that has no file (an uploaded or in-memory one).
+viewerProcessDatasetKey <- function(ds) {
+  path <- attr(ds, "cerebro_dataset_path", exact = TRUE)
+  if (
+    !is.character(path) ||
+      length(path) != 1L ||
+      is.na(path) ||
+      !nzchar(path)
+  ) {
+    return(NULL)
+  }
+  info <- suppressWarnings(file.info(path, extra_cols = FALSE))
+  if (is.na(info$size) || is.na(info$mtime)) {
+    return(NULL)
+  }
+  list(
+    path = normalizePath(path, winslash = "/", mustWork = FALSE),
+    size = as.numeric(info$size),
+    mtime = as.numeric(info$mtime)
+  )
+}
+
+## `compute()` through the process memo `slot` when the data set has a file
+## key (viewerProcessDatasetKey()), so every session on that file shares the
+## value; `key` holds what else the value depends on. Without a file key,
+## `fallback()` (the session's own memo) answers instead.
+viewerSharedMemo <- function(slot, limit, dataset_key, key, compute, fallback) {
+  if (is.null(dataset_key)) {
+    return(fallback())
+  }
+  viewerProcessMemo(slot, limit)(c(list(dataset_key), key), compute)
+}
+
 ## Gene expression registers four selectors on the same gene list; a locale
-## sort of a whole transcriptome takes about half a second. Share one.
-.viewer_sorted_gene_choices <- viewerMemoOne()
+## sort of a whole transcriptome takes about half a second. Share one across
+## sessions in the process.
+.viewer_sorted_gene_choices <- viewerProcessMemo("sorted_genes", limit = 4L)
 
 ## Gene selectors search the whole gene list in the browser (www/gene-selector.js).
 ## A server-side search answered from the first 1000 genes until the typed
 ## text's request returned, so typing "CD4" highlighted ABCD4 and Enter chose
 ## it; text typed before the search existed was never searched at all. The
 ## list is about 270 KB of JSON for 28,000 genes; encode it once per process.
-.viewer_gene_choices_json <- viewerMemoOne()
+.viewer_gene_choices_json <- viewerProcessMemo("gene_choices_json", limit = 4L)
 
 viewerGeneChoicesJSON <- function(data, req) {
   shiny::httpResponse(
@@ -5363,14 +5946,13 @@ viewerPackCellNames <- function() {
   }
   cache$cells
 }
+## The names of some canonical rows, and only those: they are cut out of the
+## Pack's names file, so a table of ten selected cells does not make the
+## 3.9 million strings of every name first.
 viewerCellBarcodesAt <- function(rows) {
-  cells <- viewerPackCellNames()
-  barcodes <- if (
-    !is.null(cells) &&
-      !anyNA(rows) &&
-      all(rows >= 1L & rows <= length(cells))
-  ) {
-    cells[rows]
+  pack <- viewerPackCurrent()
+  barcodes <- if (is.list(pack) && !anyNA(rows)) {
+    viewerPackCellBarcodesAt(pack, as.integer(rows))
   }
   barcodes %||% as.character(getMetaData()[["cell_barcode"]][rows])
 }
@@ -5852,6 +6434,11 @@ registerCellViewPointBorder <- function(
   prefix,
   defaults = function() list(draw_border = FALSE, keep_square = FALSE)
 ) {
+  set_options <- if (exists("outputOptions", mode = "function")) {
+    outputOptions
+  } else {
+    shiny::outputOptions
+  }
   output_id <- paste0(prefix, "_point_border_UI")
   output[[output_id]] <- shiny::renderUI({
     shiny::checkboxInput(
@@ -5860,7 +6447,7 @@ registerCellViewPointBorder <- function(
       value = defaults()$draw_border
     )
   })
-  shiny::outputOptions(output, output_id, suspendWhenHidden = FALSE)
+  set_options(output, output_id, suspendWhenHidden = FALSE)
   square_id <- paste0(prefix, "_keep_square_UI")
   output[[square_id]] <- shiny::renderUI({
     shiny::checkboxInput(
@@ -5869,8 +6456,17 @@ registerCellViewPointBorder <- function(
       value = defaults()$keep_square
     )
   })
-  shiny::outputOptions(output, square_id, suspendWhenHidden = FALSE)
+  set_options(output, square_id, suspendWhenHidden = FALSE)
 }
+
+## The switches of a stored-result table as it opens (cerebroResultTableControls()
+## and the Most expressed genes table): the switches are drawn with these, and
+## page code reads them through viewerControlValue() until the switches bind.
+cerebroResultTableDefaults <- list(
+  show_all = FALSE,
+  number_formatting = TRUE,
+  color_highlighting = TRUE
+)
 
 cerebroResultTableControls <- function(prefix, results_df, grouped) {
   shiny::fluidRow(
@@ -5879,21 +6475,21 @@ cerebroResultTableControls <- function(prefix, results_df, grouped) {
       shinyWidgets::materialSwitch(
         inputId = paste0(prefix, "_table_filter_switch"),
         label = "Show results for all subgroups (no pre-filtering):",
-        value = FALSE,
+        value = cerebroResultTableDefaults$show_all,
         status = "primary",
         inline = TRUE
       ),
       shinyWidgets::materialSwitch(
         inputId = paste0(prefix, "_table_number_formatting"),
         label = "Automatically format numbers:",
-        value = TRUE,
+        value = cerebroResultTableDefaults$number_formatting,
         status = "primary",
         inline = TRUE
       ),
       shinyWidgets::materialSwitch(
         inputId = paste0(prefix, "_table_color_highlighting"),
         label = "Highlight values with colours:",
-        value = TRUE,
+        value = cerebroResultTableDefaults$color_highlighting,
         status = "primary",
         inline = TRUE
       )
@@ -5918,17 +6514,13 @@ cerebroResultSubgroupUI <- function(results_df, show_all, grouped, input_id) {
   if (isTRUE(show_all) || !isTRUE(grouped)) {
     return(shiny::fluidRow())
   }
-  available_groups <- if (is.factor(results_df[[1L]])) {
-    levels(results_df[[1L]])
-  } else {
-    unique(as.character(results_df[[1L]]))
-  }
   shiny::fluidRow(shiny::column(
     12,
     shiny::selectInput(
       input_id,
       label = "Filter results for subgroup:",
-      choices = available_groups
+      choices = cerebroResultSubgroupChoices(results_df),
+      selected = cerebroResultSubgroupDefault(results_df, grouped)
     )
   ))
 }
@@ -6123,7 +6715,7 @@ viewerEmbeddedImageUrl <- function(data_uri, session = NULL) {
       ## substring() stops at 1,000,000 characters by default, which cut
       ## images above ~750 KB short; pass the end explicitly.
       writeBin(
-        base64enc::base64decode(
+        jsonlite::base64_dec(
           substring(data_uri, nchar(header[[1L]]) + 1L, nchar(data_uri))
         ),
         file
@@ -6235,6 +6827,9 @@ viewerPrivateImageUrl <- function(path, session = NULL, expected_md5 = NULL) {
           "Cache-Control" = "private, max-age=31536000, immutable",
           "ETag" = paste0('"', data$md5, '"'),
           "X-Content-Type-Options" = "nosniff",
+          ## httpuv would gzip every response: 110 ms for a 6.7 MB PNG that
+          ## comes out larger, 8 ms without.
+          "Content-Encoding" = "identity",
           ## An SVG opened as a document must not run script, whatever its
           ## markup; as an image it is unaffected.
           "Content-Security-Policy" = paste(
@@ -6315,6 +6910,29 @@ viewerTrekkerBackground <- function(tk) {
   )
 }
 
+## The value a selectInput() without `selected` binds with: its first choice.
+viewerFirstChoice <- function(choices) {
+  values <- as.character(unlist(choices, use.names = FALSE))
+  if (length(values)) values[[1L]]
+}
+
+## The subgroups a stored result table can be filtered to: the levels, or the
+## distinct values, of its first column.
+cerebroResultSubgroupChoices <- function(results_df) {
+  first <- results_df[[1L]]
+  if (is.factor(first)) levels(first) else unique(as.character(first))
+}
+
+## The subgroup a stored result table is first filtered to: the first choice,
+## which cerebroResultSubgroupUI() selects; NULL when the table has no
+## subgroup selector.
+cerebroResultSubgroupDefault <- function(results_df, grouped) {
+  if (!is.data.frame(results_df) || !isTRUE(grouped)) {
+    return(NULL)
+  }
+  viewerFirstChoice(cerebroResultSubgroupChoices(results_df))
+}
+
 ## Server side of a stored-result page (Marker genes, Enriched pathways): a
 ## method/grouping selector pair, the table-or-message shell and the table.
 ## Getters and messages are arguments, so each page passes its own and tests
@@ -6337,6 +6955,15 @@ cerebroResultPageServer <- function(
   id <- function(suffix) paste0(prefix, "_", suffix)
   method_id <- id("selected_method")
   table_id <- id("selected_table")
+  ## The method and grouping the selectors open on: the first method and its
+  ## first grouping. The selectors are drawn with these, and page code reads
+  ## them (below) until the selectors bind.
+  default_method <- function(available = methods()) {
+    viewerFirstChoice(available)
+  }
+  default_table <- function(method = default_method()) {
+    if (length(method)) viewerFirstChoice(groups(method))
+  }
   ## Resolve both initial selectors together. Changing the method updates only
   ## the group choices, so the surrounding controls do not disappear and rebind.
   output[[id("select_method_and_table_UI")]] <- shiny::renderUI({
@@ -6344,6 +6971,7 @@ cerebroResultPageServer <- function(
     if (!length(available)) {
       return(shiny::p(messages$no_methods))
     }
+    method <- default_method(available)
     shiny::fluidRow(
       shiny::column(
         6,
@@ -6351,7 +6979,7 @@ cerebroResultPageServer <- function(
           method_id,
           label = "Method",
           choices = available,
-          selected = available[[1L]],
+          selected = method,
           width = "100%"
         )
       ),
@@ -6360,7 +6988,8 @@ cerebroResultPageServer <- function(
         shiny::selectInput(
           table_id,
           label = "Grouping variable",
-          choices = groups(available[[1L]]),
+          choices = groups(method),
+          selected = default_table(method),
           width = "100%"
         )
       )
@@ -6389,24 +7018,55 @@ cerebroResultPageServer <- function(
     },
     ignoreInit = TRUE
   )
+  ## The controls as the first view reads them: bound, or until bound the
+  ## value their renderUI selects, so the table does not wait for each level
+  ## of controls to reach the browser and back.
+  selected_method <- viewerControlValue(input, method_id, default_method)
+  selected_table <- viewerControlValue(input, table_id, default_table)
+  show_all <- viewerControlValue(
+    input,
+    id("table_filter_switch"),
+    function() cerebroResultTableDefaults$show_all
+  )
+  number_formatting <- viewerControlValue(
+    input,
+    id("table_number_formatting"),
+    function() cerebroResultTableDefaults$number_formatting
+  )
+  color_highlighting <- viewerControlValue(
+    input,
+    id("table_color_highlighting"),
+    function() cerebroResultTableDefaults$color_highlighting
+  )
   ## The stored table for the selected method and grouping; shared by the
   ## shell and the table so a selection reads it once.
   selected_result <- shiny::reactive({
     shiny::req(
-      input[[method_id]],
-      input[[table_id]],
-      input[[method_id]] %in% methods(),
-      input[[table_id]] %in% groups(input[[method_id]])
+      selected_method(),
+      selected_table(),
+      selected_method() %in% methods(),
+      selected_table() %in% groups(selected_method())
     )
-    results(input[[method_id]], input[[table_id]])
+    results(selected_method(), selected_table())
   })
+  subgroup <- viewerControlValue(
+    input,
+    id("table_select_group_level"),
+    function() {
+      result <- selected_result()
+      cerebroResultSubgroupDefault(
+        result,
+        is.data.frame(result) && colnames(result)[[1L]] %in% getGroups()
+      )
+    }
+  )
   ## Table controls, or a message when the data set has no such results.
   output[[id("table_or_text_UI")]] <- shiny::renderUI({
     available <- methods()
     if (!length(available)) {
       return(shiny::p(messages$not_included))
     }
-    method <- input[[method_id]]
+    method <- selected_method()
     shiny::req(method %in% available)
     if (!length(groups(method))) {
       return(shiny::p(messages$no_groups))
@@ -6428,49 +7088,56 @@ cerebroResultPageServer <- function(
       shiny::p(messages$no_results)
     }
   })
-  output[[id("table")]] <- DT::renderDataTable({
-    shiny::req(
-      input[[method_id]],
-      input[[table_id]],
-      input[[table_id]] %in% groups(input[[method_id]])
-    )
-    step <- if (is.null(progress)) function(...) NULL else shiny::incProgress
-    render <- function() {
-      results_df <- selected_result()
-      shiny::req(is.data.frame(results_df))
-      step(0.3, detail = "Filtering data...")
-      ## Filter for one subgroup only if the user asked for it.
-      grouped <- colnames(results_df)[[1L]] %in% getGroups()
-      if (!isTRUE(input[[id("table_filter_switch")]]) && grouped) {
-        shiny::req(input[[id("table_select_group_level")]])
+  output[[id("table")]] <- viewerLazyRender(function() {
+    DT::renderDataTable({
+      shiny::req(
+        selected_method(),
+        selected_table(),
+        selected_table() %in% groups(selected_method())
+      )
+      step <- if (is.null(progress)) function(...) NULL else shiny::incProgress
+      render <- function() {
+        results_df <- selected_result()
+        shiny::req(is.data.frame(results_df))
+        step(0.3, detail = "Filtering data...")
+        ## Filter for one subgroup only if the user asked for it.
+        grouped <- colnames(results_df)[[1L]] %in% getGroups()
+        if (!isTRUE(show_all()) && grouped) {
+          shiny::req(subgroup())
+        }
+        results_df <- cerebroFilterResultRows(
+          results_df,
+          show_all(),
+          grouped,
+          subgroup()
+        )
+        step(0.6, detail = "Rendering table...")
+        cerebroResultTable(
+          results_df,
+          paste0(
+            prefix,
+            "_by_",
+            selected_method(),
+            "_",
+            selected_table()
+          ),
+          number_formatting = number_formatting(),
+          color_highlighting = color_highlighting(),
+          columns_hide = columns_hide(results_df)
+        )
       }
-      results_df <- cerebroFilterResultRows(
-        results_df,
-        input[[id("table_filter_switch")]],
-        grouped,
-        input[[id("table_select_group_level")]]
-      )
-      step(0.6, detail = "Rendering table...")
-      cerebroResultTable(
-        results_df,
-        paste0(
-          prefix,
-          "_by_",
-          input[[method_id]],
-          "_",
-          input[[table_id]]
-        ),
-        number_formatting = input[[id("table_number_formatting")]],
-        color_highlighting = input[[id("table_color_highlighting")]],
-        columns_hide = columns_hide(results_df)
-      )
-    }
-    if (is.null(progress)) {
-      render()
-    } else {
-      shiny::withProgress(message = progress, value = 0, render())
-    }
+      if (is.null(progress)) {
+        render()
+      } else {
+        shiny::withProgress(message = progress, value = 0, render())
+      }
+    })
   })
+  ## Flush the table shell and table data together in the first round trip when
+  ## the page is active (shiny_server.R re-suspends it on every other tab via
+  ## viewerOutputTab()). Guarded so standalone testServer() tests stay lazy.
+  outputOptions(output, id("table_or_text_UI"), priority = 10)
+  outputOptions(output, id("table"), suspendWhenHidden = FALSE)
   invisible(NULL)
 }
 

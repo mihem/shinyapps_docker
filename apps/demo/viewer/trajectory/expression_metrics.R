@@ -77,6 +77,7 @@ output[["trajectory_expression_metrics_UI"]] <- renderUI({
     )
   )
 })
+outputOptions(output, "trajectory_expression_metrics_UI", priority = 10)
 
 ##----------------------------------------------------------------------------##
 ## One UI/text/plot output triple per metric. The spec name is both the output
@@ -170,8 +171,8 @@ for (trajectory_metric in names(trajectory_expression_metric_specs)) {
       )
     }) %>%
       cachePlot(
-        input[["trajectory_selected_method"]],
-        input[["trajectory_selected_name"]],
+        trajectory_selected_method(),
+        trajectory_selected_name(),
         metric,
         available_crb_files$selected
       )

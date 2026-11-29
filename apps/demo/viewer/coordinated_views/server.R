@@ -86,13 +86,16 @@ coordviews_clone_task <- shiny::ExtendedTask$new(function(
   target,
   bundle_file,
   clone_contract_file,
-  viewer_pack_file
+  viewer_pack_file,
+  runtime_shared_file
 ) {
   .viewerMirai(
     {
       started <- proc.time()[["elapsed"]]
       scope <- new.env(parent = globalenv())
       sys.source(clone_contract_file, envir = scope)
+      ## the read-thread rule viewer_pack.R uses, for an App without the package
+      sys.source(runtime_shared_file, envir = scope)
       sys.source(viewer_pack_file, envir = scope)
       sys.source(bundle_file, envir = scope)
       pack <- list(
@@ -125,7 +128,8 @@ coordviews_clone_task <- shiny::ExtendedTask$new(function(
     target = target,
     bundle_file = bundle_file,
     clone_contract_file = clone_contract_file,
-    viewer_pack_file = viewer_pack_file
+    viewer_pack_file = viewer_pack_file,
+    runtime_shared_file = runtime_shared_file
   )
 })
 
@@ -151,7 +155,8 @@ cv_start_clone_task <- function(spec) {
     ),
     file.path(root, "viewer/coordinated_views/bundle.R"),
     file.path(root, "viewer/clone_contract.R"),
-    file.path(root, "viewer/core/viewer_pack.R")
+    file.path(root, "viewer/core/viewer_pack.R"),
+    file.path(root, "viewer/core/runtime_shared.R")
   )
   invisible(TRUE)
 }
@@ -289,6 +294,54 @@ coordviews_primary_bundle <- reactive({
   cv_build_bundle_safe(primary_only = TRUE)
 })
 
+## The Spatial space of the supplement, kept for the session: it depends on the
+## data set only. Emptied when another data set is loaded; filled while the
+## session is idle after a large one loads (below), so that opening Linked views
+## does not wait for the sections to be built.
+cv_spatial_cache <- new.env(parent = emptyenv())
+cv_prewarm_spatial <- function(context, tries = 6L) {
+  later::later(
+    function() {
+      shiny::withReactiveDomain(session, {
+        shiny::isolate(
+          tryCatch(
+            {
+              if (!identical(context, viewer_loaded_dataset_context())) {
+                return(invisible(NULL))
+              }
+              crb <- data_set()
+              first_frame <- viewerProjectionFirstFrameCache()
+              pack <- attr(crb, "cerebro_viewer_pack", exact = TRUE)
+              if (!is.data.frame(first_frame$meta_data) || !is.list(pack)) {
+                if (tries > 0L) {
+                  cv_prewarm_spatial(context, tries - 1L)
+                }
+                return(invisible(NULL))
+              }
+              if (
+                nrow(first_frame$meta_data) >= 2e5 &&
+                  length(crb$availableSpatial()) > 0L
+              ) {
+                cv_compact_spatial(crb, first_frame, cv_spatial_cache)
+              }
+            },
+            error = function(error) NULL
+          )
+        )
+      })
+    },
+    delay = 1.5
+  )
+}
+observeEvent(
+  viewer_loaded_dataset_context(),
+  {
+    rm(list = ls(cv_spatial_cache, all.names = TRUE), envir = cv_spatial_cache)
+    cv_prewarm_spatial(viewer_loaded_dataset_context())
+  },
+  ignoreNULL = TRUE
+)
+
 cv_prepare_progressive_supplement <- function(primary, primary_n, modalities) {
   started <- proc.time()[["elapsed"]]
   wants_clone <- "all" %in% modalities || "clone" %in% modalities
@@ -314,7 +367,8 @@ cv_prepare_progressive_supplement <- function(primary, primary_n, modalities) {
         primary,
         viewerProjectionFirstFrameCache(),
         include_clone = wants_clone && is.null(clone_spec),
-        projection_resources = projection_resources
+        projection_resources = projection_resources,
+        spatial_cache = cv_spatial_cache
       )
       if (is.null(value)) {
         value <- cv_build_progressive_supplement(
@@ -1024,6 +1078,60 @@ observeEvent(
   ignoreInit = TRUE
 )
 
+## A deferred group colouring whose codes the Viewer Pack already serves
+## (metadata/NNN.codes.bin): send the levels and colours, and let the browser
+## fetch the codes, instead of one integer per cell over the websocket. The
+## levels are the ones cv_build_groups() would send, and the Pack's code map is
+## built against exactly those levels, so the browser decodes the same values;
+## NULL (the websocket path) when the Pack cannot vouch for this column.
+cv_attribute_resource <- function(
+  crb,
+  md,
+  kind,
+  name,
+  resource_fn,
+  colors_fn
+) {
+  if (
+    !identical(kind, "groups") ||
+      !is.data.frame(md) ||
+      !is.function(resource_fn) ||
+      !is.character(name) ||
+      length(name) != 1L ||
+      is.na(name) ||
+      !nzchar(name)
+  ) {
+    return(NULL)
+  }
+  group_names <- tryCatch(crb$getGroups(), error = function(e) character(0))
+  v <- md[[name]]
+  if (
+    !name %in% group_names ||
+      !(is.factor(v) || is.character(v) || is.logical(v))
+  ) {
+    return(NULL)
+  }
+  ## Exactly cv_build_groups()'s levels.
+  lev <- cv_group_levels(v)
+  if (!length(lev)) {
+    return(NULL)
+  }
+  resource <- tryCatch(resource_fn(name, lev), error = function(e) NULL)
+  if (
+    !is.list(resource) ||
+      !identical(as.character(resource$levels), lev) ||
+      !identical(as.integer(resource$cells), nrow(md))
+  ) {
+    return(NULL)
+  }
+  resource$levels <- NULL
+  list(
+    levels = I(lev),
+    colors = I(colors_fn(name, lev)),
+    values_resource = resource
+  )
+}
+
 observeEvent(
   input[["coordviews_attribute_request"]],
   {
@@ -1057,13 +1165,33 @@ observeEvent(
     } else {
       cv_canonical_metadata(getMetaData())
     }
-    value <- cv_build_attribute(
-      data_set(),
-      metadata,
-      kind,
-      name,
-      cv_group_colors
-    )
+    ## The first-frame metadata is the Viewer Pack's canonical rows, which are
+    ## the progressive bundle's cells (cv_build_bundle's use_first_frame), so
+    ## the Pack's own codes can stand in for the websocket vector. The browser
+    ## asks again with `wire_only` if the resource fails its checks.
+    value <- if (
+      !isTRUE(request$wire_only) &&
+        is.data.frame(first_frame$meta_data) &&
+        is.list(first_frame$projections)
+    ) {
+      cv_attribute_resource(
+        data_set(),
+        metadata,
+        kind,
+        name,
+        viewerMetadataCodesAsset,
+        cv_group_colors
+      )
+    }
+    if (is.null(value)) {
+      value <- cv_build_attribute(
+        data_set(),
+        metadata,
+        kind,
+        name,
+        cv_group_colors
+      )
+    }
     req(!is.null(value))
     session$sendBinaryMessage(
       "coordviews_attribute",
@@ -1102,7 +1230,17 @@ observeEvent(
       ),
       !is.null(assets[[key]])
     )
-    uri <- cv_asset_data_uri(assets[[key]])
+    ## A picture kept in a file goes to the browser as the Viewer's image URL
+    ## (fetched over HTTP, cached by its MD5), not as a base64 string through
+    ## the websocket: 1.3 MB of JSON per Kukanja DAPI picture, 52 of them for
+    ## Linked views.
+    uri <- if (is.list(assets[[key]])) {
+      tryCatch(
+        viewerPrivateImageUrl(assets[[key]]$path, session),
+        error = function(error) NULL
+      )
+    }
+    uri <- uri %||% cv_asset_data_uri(assets[[key]])
     req(!is.null(uri))
     if (!is.character(assets[[key]])) {
       assets[[key]] <- uri
@@ -1313,37 +1451,39 @@ output[["coordviews_selected_cells_plot"]] <- renderCerebroChart({
 
 ## Table: meta data of the selected cells (same prettifyTable options as the
 ## Projection tab's table). Filtered by barcode; empty skeleton when nothing hit.
-output[["coordviews_selected_cells_table"]] <- DT::renderDataTable({
-  ## The browser lists a selection it reported by row.
-  req(
-    !viewerClientSelection(
-      "coordviews",
-      "table",
-      "coordviews_selection_indices"
+output[["coordviews_selected_cells_table"]] <- viewerLazyRender(function() {
+  DT::renderDataTable({
+    ## The browser lists a selection it reported by row.
+    req(
+      !viewerClientSelection(
+        "coordviews",
+        "table",
+        "coordviews_selection_indices"
+      )
     )
-  )
-  rows <- coordviews_selected_rows()
-  cells_df <- if (!is.null(rows)) viewerSelectedRowsMetadata(rows)
-  if (is.null(cells_df) || nrow(cells_df) == 0) {
-    viewerProjectionFirstFrameMetadata() %>%
-      dplyr::slice(0) %>%
-      prepareEmptyTable()
-  } else {
-    prettifyTable(
-      cells_df,
-      filter = list(position = "top", clear = TRUE),
-      dom = "Brtlip",
-      show_buttons = TRUE,
-      number_formatting = input[[
-        "coordviews_selected_cells_table_number_formatting"
-      ]],
-      color_highlighting = input[[
-        "coordviews_selected_cells_table_color_highlighting"
-      ]],
-      hide_long_columns = TRUE,
-      download_file_name = "linked_views_selected_cells"
-    )
-  }
+    rows <- coordviews_selected_rows()
+    cells_df <- if (!is.null(rows)) viewerSelectedRowsMetadata(rows)
+    if (is.null(cells_df) || nrow(cells_df) == 0) {
+      viewerProjectionFirstFrameMetadata() %>%
+        dplyr::slice(0) %>%
+        prepareEmptyTable()
+    } else {
+      prettifyTable(
+        cells_df,
+        filter = list(position = "top", clear = TRUE),
+        dom = "Brtlip",
+        show_buttons = TRUE,
+        number_formatting = input[[
+          "coordviews_selected_cells_table_number_formatting"
+        ]],
+        color_highlighting = input[[
+          "coordviews_selected_cells_table_color_highlighting"
+        ]],
+        hide_long_columns = TRUE,
+        download_file_name = "linked_views_selected_cells"
+      )
+    }
+  })
 })
 
 ## Info modals for the two panels.
@@ -1417,7 +1557,12 @@ cv_gene_values <- function(gene, cells = NULL, n = NULL) {
     ## HDF5Array backend; anything else takes the matrix path below.
     v <- tryCatch(
       as.numeric(viewerExpressionRow(data_set(), NULL, gene)),
-      error = function(e) NULL
+      error = function(error) {
+        if (inherits(error, "shiny.silent.error")) {
+          stop(error)
+        }
+        NULL
+      }
     )
     if (length(v) && (is.null(n) || length(v) == as.integer(n))) {
       v[is.na(v)] <- 0
@@ -1426,7 +1571,12 @@ cv_gene_values <- function(gene, cells = NULL, n = NULL) {
   }
   m <- tryCatch(
     data_set()$getExpressionMatrix(cells = cells, genes = gene),
-    error = function(e) NULL
+    error = function(error) {
+      if (inherits(error, "shiny.silent.error")) {
+        stop(error)
+      }
+      NULL
+    }
   )
   if (is.null(m)) {
     return(NULL)
@@ -1684,102 +1834,8 @@ output[["coordviews_image_ui"]] <- renderUI({
   ## controls exist for the client to re-seed on the first switch.
   img <- seed %||% img
   ## Seed the controls from the alignment preset so an external image (Visium
-  ## H&E) opens PRE-ALIGNED, exactly as the Spatial tab does. Move sliders are in
-  ## DATA units, ranged to the coordinate span so the nudge is meaningful.
-  pr <- img$preset
-  span <- img$coord_span
-  if (is.null(span) || length(span) < 2) {
-    span <- c(400, 400)
-  }
-  ## One labelled range + number pair; `label` names it for assistive tech.
-  ctl <- function(id, heading, label, mn, mx, val) {
-    number_id <- paste0(id, "-number")
-    div(
-      class = "cv-img-ctl",
-      tags$label(`for` = number_id, heading),
-      div(
-        class = "cv-img-range",
-        tags$input(
-          type = "range",
-          id = id,
-          `aria-label` = label,
-          min = mn,
-          max = mx,
-          value = val,
-          step = "any"
-        ),
-        tags$input(
-          type = "number",
-          id = number_id,
-          class = "cv-img-number",
-          min = mn,
-          max = mx,
-          value = val,
-          step = "any",
-          `aria-label` = paste(label, "value")
-        )
-      )
-    )
-  }
-  chk <- function(id, label, on) {
-    tags$label(
-      class = "cv-chk",
-      tags$input(
-        type = "checkbox",
-        id = id,
-        checked = if (isTRUE(on)) "checked"
-      ),
-      label
-    )
-  }
-  ## The range has to CONTAIN the value it is being asked to show. A preset is a
-  ## calibration someone measured; a slider ranged on the coordinate span alone
-  ## clamps anything outside it, and because the whole bar is read back together
-  ## the clamped number is then written into the state by an unrelated nudge --
-  ## the alignment silently becoming one nobody chose.
-  sx <- signif(max(span[1] * 1.2, abs(pr$offsetX %||% 0) * 1.1), 3)
-  sy <- signif(max(span[2] * 1.2, abs(pr$offsetY %||% 0) * 1.1), 3)
-  scale_x <- pr$scaleX %||% 1
-  scale_y <- pr$scaleY %||% scale_x
-  scale_lo <- min(0.3, scale_x * 0.9, scale_y * 0.9)
-  scale_hi <- max(3, scale_x * 1.1, scale_y * 1.1)
-  div(
-    class = "cv-imgbar",
-    div(
-      class = "cv-imgbar-heading",
-      tags$span(class = "cv-imgbar-title", "Alignment")
-    ),
-    ctl("cv-img-opacity", "Opacity", "Opacity", 0, 1, pr$opacity %||% 1),
-    ctl("cv-img-offx", "Horizontal", "Move X", -sx, sx, pr$offsetX %||% 0),
-    ctl("cv-img-offy", "Vertical", "Move Y", -sy, sy, pr$offsetY %||% 0),
-    ## Two scales, not one. A preset can carry scaleX != scaleY -- a calibration
-    ## that is genuinely non-uniform -- and a single slider had to pick a number
-    ## for both, so touching ANY control in this bar silently squared the image
-    ## up and threw that calibration away. Locked together by default, since a
-    ## uniform scale is the common case and two sliders to drag is a worse one.
-    ctl("cv-img-scalex", "Scale X", "Scale X", scale_lo, scale_hi, scale_x),
-    ctl("cv-img-scaley", "Scale Y", "Scale Y", scale_lo, scale_hi, scale_y),
-    ctl("cv-img-rotate", "Rotation", "Rotate", -180, 180, pr$rotation %||% 0),
-    div(
-      class = "cv-img-checks",
-      chk("cv-img-show", "Show this image", TRUE),
-      chk(
-        "cv-img-lock",
-        "Lock aspect ratio",
-        isTRUE(is.null(pr$scaleY) || identical(pr$scaleY, pr$scaleX))
-      ),
-      chk("cv-img-flipx", "Flip horizontally", isTRUE(pr$flipX)),
-      chk("cv-img-flipy", "Flip vertically", isTRUE(pr$flipY))
-    ),
-    ## Alignment is fiddly and easy to lose; the preset is the state the data set
-    ## shipped with, so there has to be a way back to it that is not "reload".
-    tags$button(
-      type = "button",
-      id = "cv-img-reset",
-      class = "cv-imgbar-reset",
-      "Reset to preset"
-    )
-  )
+  ## H&E) opens PRE-ALIGNED, exactly as the Spatial tab does.
+  viewerBackgroundImageBar("cv", img$preset, img$coord_span)
 })
 outputOptions(output, "coordviews_image_ui", suspendWhenHidden = FALSE)
 

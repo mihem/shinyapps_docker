@@ -14,6 +14,7 @@
   "viewerScatterDefaults",
   "viewerPublishChanged",
   "spatialImagePreset",
+  "spatialImageSettingPreset",
   "spatialPlotRotation",
   "rotateSpatialCoordinates",
   "viewerOutputTab",
@@ -53,6 +54,7 @@
   ".fallbackRuntimeBackendPlan",
   ".runtimeBackendRecoveryAdvice",
   ".attachExternalExpression",
+  ".runtimeH5ChecksumRecord",
   ".verifyRuntimeH5Checksum",
   ".h5ExpressionRows",
   "extra_material_table_filter",
@@ -61,7 +63,15 @@
   "viewerSelectionRows",
   "viewerRowMask",
   "selectedCellMask",
-  "trajectorySelectionValid"
+  "trajectorySelectionValid",
+  "compactViolinData",
+  "cerebroViolinData",
+  "cerebroBarChartData",
+  "cerebroSankeyData",
+  "morans_i",
+  "spatialRoiPivots",
+  "rotateSpatialCoordinatesByRoi",
+  "compute_group_hulls"
 )
 
 .viewerSourceAssignment <- function(expression) {
@@ -115,14 +125,32 @@
 }
 
 ## The cache is keyed by the path as given: normalizePath() costs 1-3 ms per
-## call on Windows.
+## call on Windows. For immutable installed package files (under .../CerebroNexus/viewer/
+## when cerebro.dev_reload is not enabled), a cached entry is reused without
+## repeating file.info(). Editable/temp files still stat on every call.
 viewerSource <- function(path, envir = parent.frame()) {
-  info <- file.info(path, extra_cols = FALSE)
-  fingerprint <- c(size = info$size, mtime = as.numeric(info$mtime))
   cached <- .viewer_source_cache[[path]]
-  if (is.null(cached) || !identical(cached$fingerprint, fingerprint)) {
+  check_stat <- is.null(cached) ||
+    !isTRUE(cached$immutable) ||
+    isTRUE(getOption("cerebro.dev_reload", FALSE))
+  fingerprint <- NULL
+  if (check_stat) {
+    info <- file.info(path, extra_cols = FALSE)
+    fingerprint <- c(size = info$size, mtime = as.numeric(info$mtime))
+  }
+  if (
+    is.null(cached) ||
+      (check_stat && !identical(cached$fingerprint, fingerprint))
+  ) {
     expressions <- parse(file = path, keep.source = FALSE)
-    shared_names <- if (identical(basename(path), "utility_functions.R")) {
+    shared_names <- if (
+      basename(path) %in%
+        c(
+          "utility_functions.R",
+          "plotting_functions.R",
+          "func_spatial_helpers.R"
+        )
+    ) {
       vapply(expressions, .viewerSourceAssignment, character(1))
     } else {
       rep(NA_character_, length(expressions))
@@ -138,8 +166,10 @@ viewerSource <- function(path, envir = parent.frame()) {
     if (any(shared)) {
       invisible(eval(expressions[shared], envir = shared_environment))
     }
+    norm_path <- gsub("\\", "/", path, fixed = TRUE)
     cached <- list(
       fingerprint = fingerprint,
+      immutable = grepl("/CerebroNexus/viewer/", norm_path, fixed = TRUE),
       expressions = expressions[!shared],
       shared_names = shared_names[shared],
       shared_environment = shared_environment
@@ -156,10 +186,18 @@ viewerSource <- function(path, envir = parent.frame()) {
 ## while `active()` is TRUE, so a click waits for one task at most. Each name is
 ## done once per process.
 .viewer_idle_done <- new.env(parent = emptyenv())
-viewerIdleRun <- function(tasks, active, delay = 0.01) {
+## The packages each package's NAMESPACE imports (viewer_package_imports() in
+## shiny_server.R), read once per process: parsing them on every quiet moment
+## cost 0.13 s for the 26 packages the Viewer loads while idle.
+.viewer_package_imports_cache <- new.env(parent = emptyenv())
+viewerIdleRun <- function(tasks, active, delay = 0.01, done = NULL) {
   tasks <- tasks[!names(tasks) %in% ls(.viewer_idle_done, all.names = TRUE)]
   step <- function(i) {
     if (i > length(tasks) || !isTRUE(active())) {
+      ## `done` when every task ran, not when the run was stopped
+      if (i > length(tasks) && is.function(done)) {
+        done()
+      }
       return(invisible())
     }
     assign(names(tasks)[[i]], TRUE, envir = .viewer_idle_done)

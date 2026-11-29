@@ -13,10 +13,16 @@ hla_label_hint <- function(label, hint) {
   tagList(
     label,
     # data-tip (not title): a CSS bubble in hla_motifs.css shows it instantly on
-    # hover, instead of the browser's slow ~1s native title tooltip.
+    # hover, instead of the browser's slow ~1s native title tooltip. The marker
+    # takes the keyboard focus (the bubble shows on focus too) and carries the
+    # hint as its accessible name, since a CSS bubble is invisible to a screen
+    # reader.
     tags$span(
       icon("info-circle"),
       class = "hla-hint",
+      tabindex = "0",
+      role = "img",
+      `aria-label` = hint,
       `data-tip` = hint
     )
   )
@@ -158,10 +164,17 @@ output$hla_associations_ui <- renderUI({
   if (!hla_has_typing()) {
     return(tags$p(
       class = "text-muted",
-      paste(
-        "No HLA typing loaded. Provide HLA typing in Data & QC to inspect",
-        "feature-specific descriptive overlap."
-      )
+      if (viewerUploadsEnabled(Cerebro.options)) {
+        paste(
+          "No HLA typing loaded. Upload HLA typing in Data & QC to inspect",
+          "feature-specific descriptive overlap."
+        )
+      } else {
+        paste(
+          "No HLA typing is stored in this data set.",
+          "HLA association analysis is unavailable."
+        )
+      }
     ))
   }
   # Same labelling/order as the network's picker: an alphabetical list of every
@@ -318,6 +331,7 @@ output$hla_associations_ui <- renderUI({
     )
   )
 })
+outputOptions(output, "hla_associations_ui", priority = 10)
 
 ## The two overlap tables update on every Feature-type/feature switch. Rendering
 ## them the normal (reactive) way tore the whole DataTable down and rebuilt it
@@ -330,7 +344,7 @@ output$hla_associations_ui <- renderUI({
 ##
 ## `skeleton` is the empty data frame the widget is rendered from; `headers`,
 ## when given, is called inside the render so it may read reactives. Returns the
-## proxy.
+## output id.
 hla_overlap_live_table <- function(
   id,
   data,
@@ -338,17 +352,23 @@ hla_overlap_live_table <- function(
   options,
   headers = NULL
 ) {
-  output[[id]] <- DT::renderDataTable(
-    DT::datatable(
-      style = "bootstrap",
-      skeleton,
-      rownames = FALSE,
-      colnames = if (is.null(headers)) colnames(skeleton) else headers(),
-      class = "display nowrap",
-      options = options
+  output[[id]] <- viewerLazyRender(function() {
+    DT::renderDataTable(
+      DT::datatable(
+        style = "bootstrap",
+        skeleton,
+        rownames = FALSE,
+        colnames = if (is.null(headers)) colnames(skeleton) else headers(),
+        class = "display nowrap",
+        options = utils::modifyList(
+          list(deferRender = TRUE, autoWidth = FALSE),
+          options
+        )
+      )
     )
-  )
-  proxy <- DT::dataTableProxy(id)
+  })
+  ## The proxy is made when the first rows are sent, so that defining the
+  ## table does not load DT (viewerLazyRender()).
   observeEvent(
     {
       req(hla_association_consumer_ready())
@@ -356,14 +376,14 @@ hla_overlap_live_table <- function(
     },
     {
       DT::replaceData(
-        proxy,
+        DT::dataTableProxy(id),
         data(),
         resetPaging = FALSE,
         rownames = FALSE
       )
     }
   )
-  proxy
+  invisible(id)
 }
 
 ## ---- Observed overlap summary ---------------------------------------------- ##
@@ -462,19 +482,27 @@ hla_overlap_table_proxy <- hla_overlap_live_table(
   }
 )
 
-output$hla_allele_matrix <- DT::renderDataTable({
-  if (!hla_has_typing()) {
-    return(NULL)
-  }
-  mat <- hla_unit_allele_matrix(
-    hla_active_typing(),
-    samples = hla_ir_samples()
-  )
-  DT::datatable(
-    style = "bootstrap",
-    mat,
-    rownames = FALSE,
-    class = "display nowrap",
-    options = list(pageLength = 10, scrollX = TRUE, dom = "tip")
-  )
+output$hla_allele_matrix <- viewerLazyRender(function() {
+  DT::renderDataTable({
+    if (!hla_has_typing()) {
+      return(NULL)
+    }
+    mat <- hla_unit_allele_matrix(
+      hla_active_typing(),
+      samples = hla_ir_samples()
+    )
+    DT::datatable(
+      style = "bootstrap",
+      mat,
+      rownames = FALSE,
+      class = "display nowrap",
+      options = list(
+        pageLength = 10,
+        scrollX = TRUE,
+        deferRender = TRUE,
+        autoWidth = FALSE,
+        dom = "tip"
+      )
+    )
+  })
 })

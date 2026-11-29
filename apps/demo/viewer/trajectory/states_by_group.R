@@ -20,48 +20,49 @@ output[["trajectory_states_by_group_UI"]] <- renderUI({
         cerebroInfoButton("states_by_group_info")
       ),
       tagList(
-        fluidRow(
-          column(
-            width = 3,
-            shinyWidgets::radioGroupButtons(
-              inputId = "states_by_group_plot_type",
-              label = NULL,
-              choices = c("Bar chart", "Sankey plot"),
-              status = "primary",
-              justified = TRUE,
-              width = "100%",
-              size = "sm"
+        ## The same fields as the page toolbars, in a row of the box.
+        div(
+          class = "cerebro-viz-toolbar cerebro-box-toolbar",
+          selectInput(
+            "states_by_group_select_other_group",
+            label = "Group to compare to",
+            choices = c(getGroups(), getCellCycle())
+          ),
+          selectInput(
+            "states_by_group_plot_type",
+            label = "Plot type",
+            choices = c("Bar chart", "Sankey plot"),
+            selected = "Bar chart"
+          ),
+          ## The values are the keys of the plot's views ("Bar chart|TRUE").
+          conditionalPanel(
+            condition = "input.states_by_group_plot_type !== 'Sankey plot'",
+            selectInput(
+              "states_by_group_show_as_percent",
+              label = "Bars show",
+              choices = c(
+                "Number of cells" = "FALSE",
+                "Percent of cells" = "TRUE"
+              ),
+              selected = "FALSE"
             )
           ),
-          column(
-            width = 9,
-            style = "padding: 5px;",
-            shinyWidgets::materialSwitch(
-              inputId = "states_by_group_show_as_percent",
-              label = "Show composition as percent [%]:",
-              status = "primary",
-              inline = TRUE
-            ),
+          div(
+            class = "cerebro-groups-switches",
             shinyWidgets::materialSwitch(
               inputId = "states_by_group_show_table",
-              label = "Show table:",
+              label = "Show table",
               status = "primary",
               inline = TRUE
             )
           )
         ),
-        tagList(
-          selectInput(
-            "states_by_group_select_other_group",
-            label = "Group to compare to:",
-            choices = c(getGroups(), getCellCycle())
-          ),
-          uiOutput("states_by_group_table_UI")
-        )
+        uiOutput("states_by_group_table_UI")
       )
     )
   )
 })
+outputOptions(output, "trajectory_states_by_group_UI", priority = 10)
 
 ##----------------------------------------------------------------------------##
 ## UI element that either shows just the plot or also a table.
@@ -80,6 +81,7 @@ output[["states_by_group_table_UI"]] <- renderUI({
     }
   )
 })
+outputOptions(output, "states_by_group_table_UI", priority = 10)
 
 ##----------------------------------------------------------------------------##
 ## Plot.
@@ -140,44 +142,46 @@ output[["states_by_group_plot"]] <- renderCerebroChart({
 ## Table.
 ##----------------------------------------------------------------------------##
 
-output[["states_by_group_table"]] <- DT::renderDataTable({
-  ## wait for these inputs
-  req(
-    trajectory_selection_ok(),
-    input[["states_by_group_select_other_group"]]
-  )
-
-  ##
-  grouping_variable <- input[["states_by_group_select_other_group"]]
-  cells_df <- trajectory_cells_reactive(grouping_variable)
-
-  ## generate table
-  composition_df <- cells_df %>%
-    calculateTableAB(
-      "state",
-      grouping_variable,
-      mode = "wide",
-      percent = input[["states_by_group_show_as_percent"]]
+output[["states_by_group_table"]] <- viewerLazyRender(function() {
+  DT::renderDataTable({
+    ## wait for these inputs
+    req(
+      trajectory_selection_ok(),
+      input[["states_by_group_select_other_group"]]
     )
 
-  ## get indices of columns that should be formatted as percent
-  if (input[["states_by_group_show_as_percent"]] == TRUE) {
-    columns_percentage <- c(3:ncol(composition_df))
-  } else {
-    columns_percentage <- NULL
-  }
+    ##
+    grouping_variable <- input[["states_by_group_select_other_group"]]
+    cells_df <- trajectory_cells_reactive(grouping_variable)
 
-  composition_df %>%
-    dplyr::rename("# of cells" = total_cell_count) %>%
-    prettifyTable(
-      filter = "none",
-      dom = "Brtlip",
-      show_buttons = FALSE,
-      number_formatting = TRUE,
-      color_highlighting = FALSE,
-      hide_long_columns = TRUE,
-      columns_percentage = columns_percentage
-    )
+    ## generate table
+    composition_df <- cells_df %>%
+      calculateTableAB(
+        "state",
+        grouping_variable,
+        mode = "wide",
+        percent = isTRUE(as.logical(input[["states_by_group_show_as_percent"]]))
+      )
+
+    ## get indices of columns that should be formatted as percent
+    if (isTRUE(as.logical(input[["states_by_group_show_as_percent"]]))) {
+      columns_percentage <- c(3:ncol(composition_df))
+    } else {
+      columns_percentage <- NULL
+    }
+
+    composition_df %>%
+      dplyr::rename("# of cells" = total_cell_count) %>%
+      prettifyTable(
+        filter = "none",
+        dom = "Brtlip",
+        show_buttons = FALSE,
+        number_formatting = TRUE,
+        color_highlighting = FALSE,
+        hide_long_columns = TRUE,
+        columns_percentage = columns_percentage
+      )
+  })
 })
 
 ##----------------------------------------------------------------------------##

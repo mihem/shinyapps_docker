@@ -1,6 +1,27 @@
 ##----------------------------------------------------------------------------##
 ## Custom functions.
 ##----------------------------------------------------------------------------##
+## Shared by the page and the server's controls (and the tests' runtime).
+source(
+  file.path(Cerebro.options[["cerebro_root"]], "viewer/ui_rgb_fields.R"),
+  local = TRUE
+)
+
+## The background-image editor of the pages that have one.
+source(
+  file.path(
+    Cerebro.options[["cerebro_root"]],
+    "viewer/ui_background_image_editor.R"
+  ),
+  local = TRUE
+)
+
+## The point size field with its "Auto" switch (Spatial and Linked views).
+source(
+  file.path(Cerebro.options[["cerebro_root"]], "viewer/ui_point_size.R"),
+  local = TRUE
+)
+
 cerebroIcon <- function(name) {
   result <- icon(name)
   result$attribs[["aria-label"]] <- NULL
@@ -51,7 +72,10 @@ boxTitle <- function(title) {
 cerebroResultPage <- function(title, controls_id, result_id, info_id) {
   tagList(
     div(class = "cerebro-viz-page-heading", h1(title)),
-    uiOutput(controls_id, class = "cerebro-result-controls"),
+    uiOutput(
+      controls_id,
+      class = "cerebro-result-controls cerebro-viz-toolbar"
+    ),
     fluidRow(cerebroBox(
       title = tagList(boxTitle(title), cerebroInfoButton(info_id)),
       div(
@@ -405,6 +429,7 @@ if (continueButton) continueButton.focus();
 
 function resetTimer() {
 clearTimers();
+if (document.documentElement.classList.contains('cerebro-access-is-denied')) return;
 closeWarning(true);
 warningTimer = setTimeout(showWarning, %s);
 logoutTimer = setTimeout(logout, %s);
@@ -414,6 +439,10 @@ if (continueButton) continueButton.addEventListener('click', resetTimer);
 if (warning) warning.addEventListener('cancel', function(event) {
 event.preventDefault();
 resetTimer();
+});
+window.addEventListener('cerebro:access-denied', function() {
+clearTimers();
+closeWarning(false);
 });
 ['mousemove', 'mousedown', 'click', 'scroll', 'keydown'].forEach(function(name) {
 window.addEventListener(name, resetTimer, { passive: name !== 'keydown' });
@@ -428,331 +457,72 @@ idleTimer();",
 )
 
 ##----------------------------------------------------------------------------##
-## Load UI content for each tab.
+## The Spatial page's scroll indicator.
+##
+## shinyjs::extendShinyjs() does two things: it returns the script for the
+## page, and it defines the functions in shinyjs::js, in this R process, for
+## the server to call (spatial/obj_projection_selected_cells.R). The second has
+## to happen in every process, also in one that reads its page from the cache
+## and evaluates no page file: so it is called here, and spatial/UI.R only
+## places the script.
 ##----------------------------------------------------------------------------##
-for (ui_page in c(
-  "load_data",
-  "overview",
-  "groups",
-  "marker_genes",
-  "gene_expression",
-  "gene_id_conversion",
-  "color_management",
-  "about",
-  "most_expressed_genes",
-  "enriched_pathways",
-  "extra_material",
-  "immune_repertoire",
-  "trajectory",
-  "spatial",
-  "trekker",
-  "coordinated_views",
-  "hla_tcr_motifs"
-)) {
+viewer_spatial_page_script <- shinyjs::extendShinyjs(
+  text = cerebro_read_file(file.path(
+    Cerebro.options[["cerebro_root"]],
+    "viewer/spatial/js_page_helpers.js"
+  )),
+  functions = c("showScrollDownIndicator", "hideScrollDownIndicator")
+)
+
+##----------------------------------------------------------------------------##
+## The page.
+##
+## Building it (the 17 UI.R files, the dashboard and the one-time rendering of
+## its static branches) took 0.7 s of every start, and gives the same page
+## until a Viewer file or a package it uses changes. The finished page is
+## therefore kept in the user's cache directory and read back at the next
+## start (ui_cache.R says what a kept page is valid for).
+##----------------------------------------------------------------------------##
+source(
+  file.path(Cerebro.options[["cerebro_root"]], "viewer/ui_cache.R"),
+  local = TRUE
+)
+viewerUiBuild <- function() {
+  ## An app.R that attaches its packages after the page is sent
+  ## (staged_start.R) attaches them now: the page files use them.
+  staged <- get0("viewer_start", inherits = TRUE)
+  if (inherits(staged, "cerebro_staged_start")) {
+    staged$attach()
+  }
   source(
-    file.path(Cerebro.options[["cerebro_root"]], "viewer", ui_page, "UI.R"),
+    file.path(Cerebro.options[["cerebro_root"]], "viewer/ui_page.R"),
+    local = TRUE
+  )
+  ui
+}
+ui <- viewerUiCached(
+  viewerUiCacheKey(
+    file.path(Cerebro.options[["cerebro_root"]], "viewer"),
+    c(
+      version = as.character(Cerebro.options[["cerebro_version"]] %||% ""),
+      www_prefix = as.character(cerebro_www_prefix %||% "")
+    )
+  ),
+  viewerUiBuild
+)
+
+## The page opens on the App's start page (viewerStartTab() in
+## viewer/core/shared_resources.R): its sidebar link is marked here, so that
+## Shiny's first message names that page and the session starts there instead
+## of on Data info. Not in the page that is kept (above), which does not
+## depend on the data sets; a kept document is marked as it is restored.
+if (!exists("viewerUiStartTab", mode = "function")) {
+  source(
+    file.path(
+      Cerebro.options[["cerebro_root"]],
+      "viewer/core/shared_resources.R"
+    ),
     local = TRUE
   )
 }
-
-##----------------------------------------------------------------------------##
-## Create dashboard with different tabs.
-##----------------------------------------------------------------------------##
-## Use the recorded version so standalone bundles need no installed package.
-brand_version <- Cerebro.options[["cerebro_version"]]
-brand_version_label <- NULL
-if (
-  length(brand_version) &&
-    !is.na(brand_version[[1L]]) &&
-    nzchar(as.character(brand_version[[1L]]))
-) {
-  brand_version_label <- tags$span(
-    class = "cerebro-brand-version",
-    paste0("v", as.character(brand_version[[1L]]))
-  )
-}
-ui <- dashboardPage(
-  title = "CerebroNexus",
-  ## Header is collapsed to zero height by the theme (see www/custom.css); the
-  ## brand now lives at the top of the sidebar. We keep an empty
-  ## dashboardHeader() because shinydashboard requires one for layout.
-  dashboardHeader(title = NULL),
-  dashboardSidebar(
-    tags$head(tags$style(HTML(".content-wrapper {overflow-x: scroll;}"))),
-    div(
-      class = "cerebro-brand",
-      ## Rounded-geometric wordmark: the letters are vector outlines (Fredoka,
-      ## SIL OFL), so it renders identically without depending on any installed
-      ## font. Cerebro in near-black, Nexus in the amber accent. Kept in its own
-      ## file (www/cerebronexus.svg) rather than inlined as ~10KB of path data.
-      HTML(
-        paste(
-          readLines(
-            paste0(
-              Cerebro.options[["cerebro_root"]],
-              "/viewer/www/cerebronexus.svg"
-            ),
-            warn = FALSE
-          ),
-          collapse = ""
-        )
-      ),
-      brand_version_label
-    ),
-    tags$button(
-      type = "button",
-      id = "cerebro-nav-close",
-      class = "cerebro-nav-close",
-      `aria-label` = "Close navigation",
-      HTML("&times;")
-    ),
-    uiOutput("crb_file_selector_UI", class = "cerebro-dataset-switcher"),
-    sidebarMenu(
-      id = "sidebar",
-      menuItem(
-        "Data info",
-        tabName = "loadData",
-        icon = cerebroIcon("info"),
-        selected = TRUE
-      ),
-      ## Shown by default; hidden for a data set without projections.
-      shiny::tagAppendAttributes(
-        menuItem(
-          "Projection",
-          tabName = "overview",
-          icon = cerebroIcon("home")
-        ),
-        id = "sidebar_item_overview"
-      ),
-      conditionalSidebarItem(
-        "Linked views",
-        "coordinated_views",
-        "link"
-      ),
-      menuItem(
-        "Groups",
-        tabName = "groups",
-        icon = cerebroIcon("layer-group")
-      ),
-      ## Conditional items are present when shinydashboard binds the sidebar,
-      ## then shown only for data sets that support them. Keeping their anchors
-      ## in the initial DOM lets updateTabItems() select them reliably.
-      conditionalSidebarItem("Marker genes", "markerGenes", "list-alt"),
-      conditionalSidebarItem(
-        "Most expressed genes",
-        "mostExpressedGenes",
-        "bullhorn"
-      ),
-      conditionalSidebarItem(
-        "Enriched pathways",
-        "enrichedPathways",
-        "sitemap"
-      ),
-      conditionalSidebarItem("Extra material", "extra_material", "gift"),
-      conditionalSidebarItem(
-        "Immune repertoire",
-        "immune_repertoire",
-        "dna"
-      ),
-      conditionalSidebarItem("Trajectory", "trajectory", "route"),
-      conditionalSidebarItem("Spatial", "spatial", "map-pin"),
-      conditionalSidebarItem("Trekker", "trekker", "map-marked-alt"),
-      conditionalSidebarItem(
-        "HLA & TCR Motifs",
-        "hla_tcr_motifs",
-        "fingerprint"
-      ),
-      menuItem(
-        "Gene expression",
-        tabName = "geneExpression",
-        icon = cerebroIcon("signal")
-      ),
-      menuItem(
-        "Gene ID conversion",
-        tabName = "geneIdConversion",
-        icon = cerebroIcon("barcode")
-      ),
-      menuItem(
-        "Colour management",
-        tabName = "color_management",
-        icon = cerebroIcon("palette")
-      ),
-      menuItem("About", tabName = "about", icon = cerebroIcon("at"))
-    ),
-    uiOutput("preferences_options", class = "cerebro-sidebar-preferences")
-  ),
-  dashboardBody(
-    shinyjs::useShinyjs(),
-    tags$button(
-      type = "button",
-      id = "cerebro-nav-scrim",
-      `aria-label` = "Close navigation",
-      `aria-hidden` = "true",
-      tabindex = "-1"
-    ),
-    tags$div(
-      id = "cerebro-update-status",
-      class = "sr-only",
-      role = "status",
-      `aria-live` = "polite",
-      `aria-atomic` = "true"
-    ),
-    tags$dialog(
-      id = "session-timeout-warning",
-      role = "dialog",
-      `aria-modal` = "true",
-      `aria-labelledby` = "session-timeout-warning-title",
-      `aria-describedby` = "session-timeout-warning-message",
-      tags$h2(id = "session-timeout-warning-title", "Session expiring"),
-      tags$p(
-        id = "session-timeout-warning-message",
-        "Your session will end in ",
-        tags$span(id = "session-timeout-countdown", "60"),
-        " seconds unless you continue."
-      ),
-      tags$button(
-        id = "session-timeout-continue",
-        type = "button",
-        class = "btn btn-primary",
-        "Continue session"
-      )
-    ),
-    ## App CSS/JS as cacheable static resources (served from the cerebro_www
-    ## resource path registered above) instead of inlined into every page. The
-    ## browser caches them across connections and downloads them in parallel;
-    ## scripts are deferred so they run after the document parses (each is a
-    ## self-contained IIFE with its own Shiny-readiness retry, so order-safe).
-    ##  - custom.css      : Console design language; overrides AdminLTE 2 chrome.
-    ##  - fill_height.js  : sizes any .cerebro-fill element to the live viewport.
-    ##  - trekker.css     : Trekker insight/QC presentation shared with Linked views.
-    ##  - hla_motifs.*    : HLA association table and the node-size slider.
-    tags$head(
-      tags$style(HTML(
-        "html, body { background: #f7f7f9; } .cerebro-starting .wrapper { visibility: hidden; } #cerebro-startup { position: fixed; inset: 0; z-index: 2147483000; display: grid; place-items: center; background: #f7f7f9; color: #51545c; font: 16px Arial, sans-serif; transition: opacity .12s ease-out; } #cerebro-startup > div { text-align: center; } #cerebro-startup button { margin-top: 16px; } @media (prefers-reduced-motion: reduce) { #cerebro-startup { transition: none; } }"
-      )),
-      tags$script(HTML(
-        "document.documentElement.classList.add('cerebro-starting');"
-      )),
-      cerebro_js("page-lifecycle.js", defer = TRUE),
-      cerebro_js("startup.js", defer = TRUE),
-      cerebro_css("custom.css"),
-      cerebro_css("trekker.css"),
-      cerebro_css("hla_motifs.css"),
-      cerebro_css("coordviews.css"),
-      cerebro_js("fill_height.js", defer = TRUE),
-      cerebro_js("cv-geom.js", defer = TRUE),
-      cerebro_js("cell_views_state.js", defer = TRUE),
-      cerebro_js("dataset-context.js"),
-      cerebro_js("cell_points_gpu.js"),
-      cerebro_js("cell_views_wire.js"),
-      cerebro_js("hla_motifs.js", defer = TRUE),
-      cerebro_js("coordviews-config.js", defer = TRUE),
-      cerebro_js("viewer-shell.js", defer = TRUE),
-      cerebro_js("gene-feedback.js", defer = TRUE),
-      cerebro_js("view-feedback.js", defer = TRUE),
-      cerebro_js("cerebro-charts.js", defer = TRUE),
-      cerebro_js("selection-table.js", defer = TRUE),
-      cerebro_js("multiselect.js", defer = TRUE),
-      cerebro_js("gene-selector.js", defer = TRUE),
-      cerebro_js("background-model.js"),
-      cerebro_js("cell_views.js"),
-      cerebro_js("settings_drawer.js", defer = TRUE),
-      cerebro_js("specialist-view-state.js", defer = TRUE)
-    ),
-    tags$main(
-      id = "main-content",
-      tabindex = "-1",
-      tags$div(
-        id = "cerebro-page-loader-announcement",
-        class = "sr-only",
-        role = "status",
-        `aria-live` = "polite",
-        `aria-atomic` = "true"
-      ),
-      tags$div(
-        id = "cerebro-page-loader",
-        class = "cerebro-page-loader",
-        `aria-hidden` = "true",
-        hidden = "hidden",
-        tags$span(
-          class = "cerebro-page-loader-spinner",
-          `aria-hidden` = "true"
-        ),
-        tags$span(
-          class = "cerebro-page-loader-copy",
-          tags$span(
-            id = "cerebro-page-loader-detail",
-            "Preparing data and visualisation…"
-          )
-        )
-      ),
-      tabItems(
-        tab_load_data,
-        tab_overview,
-        tab_coordinated_views,
-        tab_groups,
-        tab_marker_genes,
-        tab_most_expressed_genes,
-        tab_enriched_pathways,
-        tab_extra_material,
-        tab_immune_repertoire,
-        tab_trajectory,
-        tab_spatial,
-        tab_trekker,
-        tab_hla_tcr_motifs,
-        tab_gene_expression,
-        tab_gene_id_conversion,
-        tab_color_management,
-        tab_about
-      )
-    ),
-    tags$script(HTML(inactivity))
-  )
-)
-
-ui$children <- tagList(
-  tags$div(
-    id = "cerebro-startup",
-    tags$div(
-      tags$div(
-        style = "width:200px;margin:0 auto 24px",
-        `aria-hidden` = "true",
-        HTML(paste(
-          readLines(
-            file.path(
-              Cerebro.options[["cerebro_root"]],
-              "viewer/www/cerebronexus.svg"
-            ),
-            warn = FALSE
-          ),
-          collapse = "\n"
-        ))
-      ),
-      tags$div(
-        role = "status",
-        `aria-live` = "polite",
-        `data-startup-message` = "",
-        "Opening workspace\u2026"
-      ),
-      tags$button(
-        type = "button",
-        class = "btn btn-default",
-        `data-startup-retry` = "",
-        hidden = "hidden",
-        "Reload"
-      )
-    )
-  ),
-  tags$a(
-    class = "cerebro-skip-link",
-    href = "#main-content",
-    "Skip to main content"
-  ),
-  ui$children
-)
-
-source(
-  file.path(Cerebro.options[["cerebro_root"]], "viewer/static_ui.R"),
-  local = TRUE
-)
-ui <- viewerStaticUI(ui)
+ui <- viewerUiStartTab(ui, viewerStartTab(Cerebro.options))

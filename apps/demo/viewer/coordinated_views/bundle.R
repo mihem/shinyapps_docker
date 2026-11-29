@@ -422,15 +422,21 @@ cv_external_images <- function(
       image$asset_path <- img_path
       image$asset_mime <- mime
     } else {
-      if (!requireNamespace("base64enc", quietly = TRUE)) {
-        next
-      }
       image$uri <- viewerPrivateImageUrl(img_path) %||%
         paste0(
           "data:",
           mime,
           ";base64,",
-          base64enc::base64encode(img_path)
+          gsub(
+            "\n",
+            "",
+            jsonlite::base64_enc(readBin(
+              img_path,
+              "raw",
+              file.info(img_path)$size
+            )),
+            fixed = TRUE
+          )
         )
     }
     out[[length(out) + 1L]] <- image
@@ -774,6 +780,20 @@ cv_clone <- function(
   )
 }
 
+## The levels a categorical column is coloured by: a factor's levels, else its
+## distinct values in natural order ("Cluster 2" before "Cluster 10"); never
+## NA. Every path that sends a grouping's levels (cv_build_groups(),
+## cv_build_deferred_metadata(), cv_attribute_resource() in server.R) uses
+## these, so the codes each path sends decode to the same values.
+cv_group_levels <- function(v) {
+  lev <- if (is.factor(v)) {
+    levels(v)
+  } else {
+    .runtimeNaturalSort(unique(as.character(v)))
+  }
+  lev[!is.na(lev)]
+}
+
 ## Categorical groupings: each md group column -> {values, levels, colors}.
 cv_build_groups <- function(crb, md, colors_fn, only = NULL) {
   group_names <- tryCatch(crb$getGroups(), error = function(e) character(0))
@@ -786,8 +806,7 @@ cv_build_groups <- function(crb, md, colors_fn, only = NULL) {
     if (is.null(v)) {
       next
     }
-    lev <- if (is.factor(v)) levels(v) else sort(unique(as.character(v)))
-    lev <- lev[!is.na(lev)]
+    lev <- cv_group_levels(v)
     if (!length(lev)) {
       next
     }
@@ -936,8 +955,52 @@ cv_build_projections <- function(
 ##   - EXTERNAL (Visium H&E): separate files configured for this exact dataset
 ##     and FOV, with an optional per-image alignment preset and explicit bounds.
 ## Returns list(name, x, y, image) or NULL.
+## The section as Linked views' compact scenes use it, without reading a cell
+## name (viewerSpatialDataByRows()); NULL when it cannot be read so, and
+## `cv_spatial_data()` names the cells. A ROI of a cell is read from the
+## metadata at its row.
+
+cv_spatial_data_by_rows <- function(crb, nm, metadata) {
+  viewerSpatialDataByRows(crb, nm)
+}
+
+## The ROI of each cell of a section named by metadata rows (NA where the
+## metadata has none), as spatial_metadata_facet() finds it by cell name, and
+## the pivots the ROIs rotate about; with no ROI field, none.
+cv_roi_by_rows <- function(coordinates, metadata) {
+  field <- spatial_metadata_field(metadata, spatial_roi_fields)
+  if (is.null(field)) {
+    return(NULL)
+  }
+  rows <- attr(coordinates, "row.names")
+  values <- as.character(metadata[[field]][rows])
+  values[is.na(values) | !nzchar(values)] <- NA_character_
+  values
+}
+cv_roi_context_by_rows <- function(coordinates, metadata, degrees) {
+  roi <- cv_roi_by_rows(coordinates, metadata)
+  list(
+    roi_by_cell = roi,
+    pivots = if (is.null(roi)) {
+      list()
+    } else {
+      spatialRoiPivots(coordinates, roi, degrees)
+    }
+  )
+}
+cv_roi_values_by_rows <- function(metadata, coordinates) {
+  roi <- cv_roi_by_rows(coordinates, metadata)
+  if (is.null(roi)) character() else unique(roi[!is.na(roi)])
+}
+
 cv_spatial_data <- function(crb, nm) {
-  crb$getSpatialData(nm, hydrate_molecules = FALSE)
+  ## Rows a thin CRB stores as metadata rows get the Pack's cell names first.
+  viewerPackRestoreSpatialNames(
+    attr(crb, "cerebro_viewer_pack", exact = TRUE),
+    crb,
+    nm
+  )
+  viewerGetSpatialData(crb, nm)
 }
 
 ## Canonical rows of a section's cells: the Viewer's section rows (the Viewer
@@ -962,8 +1025,13 @@ cv_spatial_one <- function(
   roi_value = NULL,
   metadata = NULL,
   spatial_data = NULL,
-  compact = FALSE
+  compact = FALSE,
+  by_rows = FALSE
 ) {
+  ## `by_rows`: the section comes from cv_spatial_data_by_rows(), its cells
+  ## numbered by metadata rows; no cell name is made for it, and the ROI of a
+  ## cell is the metadata's at its row.
+  by_rows <- isTRUE(by_rows) && isTRUE(compact)
   sd <- tryCatch(
     spatial_data %||% cv_spatial_data(crb, nm),
     error = function(e) NULL
@@ -978,7 +1046,11 @@ cv_spatial_one <- function(
   if (is.null(metadata)) {
     metadata <- tryCatch(crb$getMetaData(), error = function(error) NULL)
   }
-  context <- spatial_roi_transform_context(co, metadata, degrees = rotation)
+  context <- if (by_rows) {
+    cv_roi_context_by_rows(co, metadata, rotation)
+  } else {
+    spatial_roi_transform_context(co, metadata, degrees = rotation)
+  }
   rois <- unique(as.character(context$roi_by_cell))
   rois <- rois[!is.na(rois) & nzchar(rois)]
   ## A single-ROI FOV has the same default scene as Spatial's single-ROI view.
@@ -990,31 +1062,48 @@ cv_spatial_one <- function(
   roi_value <- spatial_roi_value(roi_value)
   if (nzchar(roi_value)) {
     keep <- !is.na(context$roi_by_cell) & context$roi_by_cell == roi_value
+    kept <- if (by_rows) keep
     co <- co[keep, , drop = FALSE]
     if (!nrow(co)) {
       return(NULL)
     }
     co <- rotateSpatialCoordinatesByRoi(
       co,
-      as.character(context$roi_by_cell[rownames(co)]),
+      as.character(
+        if (by_rows) {
+          context$roi_by_cell[keep]
+        } else {
+          context$roi_by_cell[rownames(co)]
+        }
+      ),
       spatialRoiSettings(opts, dataset_name, nm),
       rotation,
       pivots = context$pivots
     )
   } else {
+    kept <- NULL
     co <- rotateSpatialCoordinates(co, rotation)
   }
-  spatial_cells <- cv_cell_ids(
-    rownames(co),
-    paste0("Spatial section `", nm, "`")
-  )
+  spatial_cells <- if (!by_rows) {
+    cv_cell_ids(rownames(co), paste0("Spatial section `", nm, "`"))
+  }
   rows <- NULL
   geometry <- NULL
   if (isTRUE(compact)) {
-    section_cells <- rownames(sd$coordinates)
-    section_rows <- cv_spatial_section_rows(nm, sd$coordinates, cells)
-    whole <- identical(spatial_cells, section_cells)
-    rows <- if (whole) {
+    section_cells <- if (!by_rows) rownames(sd$coordinates)
+    section_rows <- if (by_rows) {
+      attr(sd$coordinates, "row.names")
+    } else {
+      cv_spatial_section_rows(nm, sd$coordinates, cells)
+    }
+    whole <- if (by_rows) {
+      is.null(kept) || all(kept)
+    } else {
+      identical(spatial_cells, section_cells)
+    }
+    rows <- if (by_rows) {
+      if (is.null(kept)) section_rows else section_rows[kept]
+    } else if (whole) {
       section_rows
     } else {
       section_rows[match(spatial_cells, section_cells)]
@@ -1213,6 +1302,17 @@ cv_spatial_one <- function(
       spatial_defaults$point_opacity,
     builder_point_size = section_appearance$point_size %||%
       spatial_defaults$point_size,
+    ## The size the Pack's builder recommends for the whole section, when
+    ## nobody set one: the browser scales it to the panel.
+    point_size_hint = if (
+      is.null(section_appearance$point_size) && !nzchar(roi_value)
+    ) {
+      viewerPackSpatialPointSize(
+        attr(crb, "cerebro_viewer_pack", exact = TRUE),
+        nm,
+        coordinates = co
+      )
+    },
     builder_percentage_cells = spatial_defaults$percentage_cells_to_show,
     ## The picker list; the first entry is the default background.
     images = images
@@ -1233,7 +1333,12 @@ cv_build_spatial <- function(crb, cells, metadata = NULL, compact = FALSE) {
     tryCatch(crb$getMetaData(), error = function(error) NULL)
   built <- list()
   for (nm in sp_names) {
-    sd <- tryCatch(cv_spatial_data(crb, nm), error = function(error) NULL)
+    sd <- if (isTRUE(compact)) {
+      cv_spatial_data_by_rows(crb, nm, metadata)
+    }
+    by_rows <- !is.null(sd)
+    sd <- sd %||%
+      tryCatch(cv_spatial_data(crb, nm), error = function(error) NULL)
     if (is.null(sd)) {
       next
     }
@@ -1244,17 +1349,22 @@ cv_build_spatial <- function(crb, cells, metadata = NULL, compact = FALSE) {
       TRUE,
       metadata = metadata,
       spatial_data = sd,
-      compact = compact
+      compact = compact,
+      by_rows = by_rows
     )
     if (is.null(scene)) {
       next
     }
     built[[length(built) + 1L]] <- scene
-    rois <- spatial_metadata_facet(
-      metadata,
-      rownames(sd$coordinates),
-      spatial_roi_fields
-    )$values
+    rois <- if (by_rows) {
+      cv_roi_values_by_rows(metadata, sd$coordinates)
+    } else {
+      spatial_metadata_facet(
+        metadata,
+        rownames(sd$coordinates),
+        spatial_roi_fields
+      )$values
+    }
     if (length(rois) > 1L) {
       for (roi in rois) {
         scene <- cv_spatial_one(
@@ -1265,7 +1375,8 @@ cv_build_spatial <- function(crb, cells, metadata = NULL, compact = FALSE) {
           roi,
           metadata,
           sd,
-          compact = compact
+          compact = compact,
+          by_rows = by_rows
         )
         if (is.null(scene)) {
           next
@@ -1297,6 +1408,7 @@ cv_build_spatial <- function(crb, cells, metadata = NULL, compact = FALSE) {
   }
   space$builder_point_opacity <- first$builder_point_opacity
   space$builder_point_size <- first$builder_point_size
+  space$point_size_hint <- first$point_size_hint
   space$builder_percentage_cells <- first$builder_percentage_cells
   ## Only when there is no `samples` list to hold them: with one, the space's
   ## default section IS samples[[1]] and repeating its images here would send
@@ -1318,6 +1430,7 @@ cv_build_spatial <- function(crb, cells, metadata = NULL, compact = FALSE) {
         y_range = if (is.null(s$y_range)) NULL else I(s$y_range),
         builder_point_opacity = s$builder_point_opacity,
         builder_point_size = s$builder_point_size,
+        point_size_hint = s$point_size_hint,
         builder_percentage_cells = s$builder_percentage_cells,
         images = I(s$images)
       )
@@ -2123,12 +2236,7 @@ cv_build_bundle <- function(
 
 cv_build_deferred_metadata <- function(crb, md, primary) {
   deferred_group <- function(name, value) {
-    levels <- if (is.factor(value)) {
-      levels(value)
-    } else {
-      sort(unique(as.character(value)))
-    }
-    levels <- levels[!is.na(levels)]
+    levels <- cv_group_levels(value)
     if (!length(levels)) {
       return(NULL)
     }
@@ -2217,12 +2325,40 @@ cv_supplement <- function(
   )
 }
 
+## A value kept in the environment `cache` under `key`: built once. Without a
+## cache it is built every time.
+cv_memo <- function(cache, key, build) {
+  if (!is.environment(cache)) {
+    return(build())
+  }
+  if (!exists(key, envir = cache, inherits = FALSE)) {
+    assign(key, list(value = build()), envir = cache)
+  }
+  get(key, envir = cache, inherits = FALSE)$value
+}
+
+## The compact Spatial space of the supplement, from the Pack's section index
+## and the first-frame metadata (no cell name is read). Kept in `cache` when
+## given, so a session that built it while idle (cv_prewarm_spatial() in
+## server.R) hands it over at once when Linked views opens.
+cv_compact_spatial <- function(crb, first_frame, cache = NULL) {
+  cv_memo(cache, "spatial", function() {
+    cv_build_spatial(
+      crb,
+      cells = cv_canonical_metadata(crb$getMetaData())$cell_barcode,
+      metadata = first_frame$meta_data,
+      compact = TRUE
+    )
+  })
+}
+
 cv_build_compact_supplement <- function(
   crb,
   primary,
   first_frame,
   include_clone = TRUE,
-  projection_resources = list()
+  projection_resources = list(),
+  spatial_cache = NULL
 ) {
   pack <- attr(crb, "cerebro_viewer_pack", exact = TRUE)
   valid <- is.list(pack) &&
@@ -2255,12 +2391,7 @@ cv_build_compact_supplement <- function(
   )
   ## Spatial scenes take their rows from the Pack's section index too, and
   ## sample and ROI facets from the first-frame metadata.
-  spatial <- cv_build_spatial(
-    crb,
-    cells = cells(),
-    metadata = first_frame$meta_data,
-    compact = TRUE
-  )
+  spatial <- cv_compact_spatial(crb, first_frame, spatial_cache)
   if (!is.null(spatial)) {
     spaces[[length(spaces) + 1L]] <- spatial
   }
@@ -2403,12 +2534,21 @@ cv_asset_data_uri <- function(asset) {
       !is.character(mime) ||
       length(mime) != 1L ||
       is.na(mime) ||
-      !(mime %in% c("image/png", "image/jpeg", "image/svg+xml")) ||
-      !requireNamespace("base64enc", quietly = TRUE)
+      !(mime %in% c("image/png", "image/jpeg", "image/svg+xml"))
   ) {
     return(NULL)
   }
-  paste0("data:", mime, ";base64,", base64enc::base64encode(path))
+  paste0(
+    "data:",
+    mime,
+    ";base64,",
+    gsub(
+      "\n",
+      "",
+      jsonlite::base64_enc(readBin(path, "raw", file.info(path)$size)),
+      fixed = TRUE
+    )
+  )
 }
 
 cv_defer_assets <- function(value) {

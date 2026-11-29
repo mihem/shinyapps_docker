@@ -12,6 +12,42 @@
   }
   document.addEventListener("transitionend", guardSidebarTransition, true);
 
+  // Shiny fades a closed progress notification out over 250 ms (jQuery
+  // fadeOut, which writes the card's inline opacity), its spinner turning all
+  // the while: the work is done, but the screen keeps changing. A progress card
+  // leaves at once instead. Shiny never fades one in, so an inline opacity
+  // means it is closing. The panel is made with the first card, on <body>.
+  function watchNotificationPanel(panel) {
+    if (panel.__cerebroWatched) return;
+    panel.__cerebroWatched = true;
+    new MutationObserver(function (records) {
+      records.forEach(function (record) {
+        var card = record.target;
+        if (card.classList && card.classList.contains("shiny-notification") &&
+            card.style.opacity !== "" &&
+            card.querySelector(".shiny-progress-notification")) {
+          card.classList.add("cerebro-notification-leaving");
+        }
+      });
+    }).observe(panel, { attributes: true, attributeFilter: ["style"], subtree: true });
+  }
+  function watchNotifications() {
+    new MutationObserver(function (records) {
+      records.forEach(function (record) {
+        record.addedNodes.forEach(function (node) {
+          if (node.id === "shiny-notification-panel") watchNotificationPanel(node);
+        });
+      });
+    }).observe(document.body, { childList: true });
+  }
+
+  // How long work runs before the page shows any sign of it: a result that
+  // is ready sooner never flashes a card, a dimmed output or a spinner. One
+  // number for the page's loading card and for a single output's updating
+  // state; --wait-delay in custom.css has the same value for the progress card
+  // and the plot spinners.
+  var WAIT_SHOW_MS = 400;
+
   var MOBILE_QUERY = "(max-width: 767px)";
   function ready(fn) {
     if (document.readyState === "loading") {
@@ -37,6 +73,68 @@
     function install() {
       if (installed || !window.Shiny || !window.Shiny.addCustomMessageHandler) return;
       installed = true;
+      window.Shiny.addCustomMessageHandler("cerebro_access_denied", function (message) {
+        if (!message || typeof message.message !== "string") return;
+        var alert = document.getElementById("cerebro-access-denied");
+        if (!alert) {
+          alert = document.createElement("dialog");
+          alert.id = "cerebro-access-denied";
+          alert.className = "cerebro-session-dialog";
+          alert.setAttribute("role", "alertdialog");
+          alert.setAttribute("aria-modal", "true");
+          alert.setAttribute("aria-labelledby", "cerebro-access-denied-title");
+          alert.setAttribute("aria-describedby", "cerebro-access-denied-message");
+          alert.tabIndex = -1;
+          var title = document.createElement("h2");
+          title.id = "cerebro-access-denied-title";
+          var detail = document.createElement("p");
+          detail.id = "cerebro-access-denied-message";
+          alert.appendChild(title);
+          alert.appendChild(detail);
+          alert.addEventListener("cancel", function (event) { event.preventDefault(); });
+          document.body.appendChild(alert);
+        }
+        alert.querySelector("h2").textContent = message.title || "Access token required";
+        alert.querySelector("p").textContent = message.message;
+        document.documentElement.classList.add("cerebro-access-is-denied");
+        document.dispatchEvent(new CustomEvent("cerebro:overlay-opening", {
+          detail: { owner: "viewer-access" }
+        }));
+        window.dispatchEvent(new CustomEvent("cerebro:access-denied"));
+        document.documentElement.classList.remove("cerebro-starting");
+        var startup = document.getElementById("cerebro-startup");
+        if (startup) startup.remove();
+        if (!alert.open) alert.showModal();
+        alert.focus();
+      });
+      // Keep ?page= and ?dataset= in the address bar (other query parameters
+      // stay) without adding history entries. The query wins over a /name path
+      // on reload, so switching data sets never rewrites the path, which may be
+      // the App's mount point.
+      function setQuery(name, value) {
+        if (typeof value !== "string" || !window.history.replaceState) return;
+        var url = new URL(window.location.href);
+        url.searchParams.set(name, value);
+        window.history.replaceState(window.history.state, "", url.toString());
+      }
+      window.Shiny.addCustomMessageHandler("cerebro_page_url", function (message) {
+        if (message) setQuery("page", message.page);
+      });
+      window.Shiny.addCustomMessageHandler("cerebro_dataset_url", function (message) {
+        if (!message || typeof message.dataset !== "string") return;
+        var url = new URL(window.location.href);
+        var segments = url.pathname.split("/").filter(Boolean);
+        var named = false;
+        try {
+          named = segments.length > 0 &&
+            decodeURIComponent(segments[segments.length - 1]) === message.dataset;
+        } catch (e) {
+          // A malformed escape in the path (/%E0%A4%A) is just not a name.
+        }
+        // Already addressed by /name: leave the first load's URL alone.
+        if (named && !url.searchParams.has("dataset")) return;
+        setQuery("dataset", message.dataset);
+      });
       window.Shiny.addCustomMessageHandler("cerebro_initial_page", function (message) {
         if (navigated || !message || typeof message.selected !== "string") return;
         var links = document.querySelectorAll('.main-sidebar a[data-toggle="tab"]');
@@ -54,6 +152,79 @@
     install();
   }
   ready(installInitialNavigation);
+  ready(watchNotifications);
+
+  // A page's outputs are reported visible with the page change itself. Shiny
+  // reports an output's visibility from an IntersectionObserver, after the next
+  // layout and a 100 ms debounce, in a message after the one that names the
+  // page. The server loads a page's code when the page is named
+  // (shiny_server.R, load_deferred_viewer_server()) and Shiny suspends an output
+  // it does not yet know to be shown, so every output of a newly opened page
+  // (its toolbar, tables and plots) rendered only after the browser's next
+  // message: a round trip after the plot, on every page. Measured here as
+  // Shiny measures it (a box with a size), once the tab is shown, in the same
+  // turn as the page change, so both go in one message; Shiny's own report of
+  // the same value later is not sent again.
+  function installPageOutputVisibility() {
+    if (!window.jQuery) return;
+    function report(pane, shown, priority) {
+      var shiny = window.Shiny;
+      if (!pane || !shiny || typeof shiny.setInputValue !== "function") return;
+      var outputs = pane.querySelectorAll(".shiny-bound-output[id]");
+      for (var i = 0; i < outputs.length; i++) {
+        if (shown(outputs[i], pane)) {
+          shiny.setInputValue(
+            ".clientdata_output_" + outputs[i].id + "_hidden", false,
+            priority ? { priority: priority } : undefined
+          );
+        }
+      }
+    }
+    // Before the page is shown (it has no size yet): shown once it is, unless
+    // something between the output and the page hides it (a closed drawer, an
+    // inactive inner tab, a collapsed box). Shiny's own report corrects a guess.
+    function willShow(element, pane) {
+      for (var node = element; node && node !== pane; node = node.parentElement) {
+        if (window.getComputedStyle(node).display === "none") return false;
+      }
+      return true;
+    }
+    function hasSize(element) {
+      return element.offsetWidth > 0 || element.offsetHeight > 0;
+    }
+    function paneOf(link) {
+      var value = link && link.getAttribute("data-value");
+      return value ? document.getElementById("shiny-tab-" + value) : null;
+    }
+    // A click on the menu: sent at once ("event"), before the page change
+    // the click is about to send, so the server knows the outputs are shown
+    // when it loads the page's code for that change. At the end of the click's
+    // turn, and only for the page that is then shown: a second click in the
+    // same turn leaves the first page hidden, and outputs reported shown that
+    // Shiny never saw shown would stay so (and render while hidden).
+    document.addEventListener("click", function (event) {
+      var link = event.target && event.target.closest &&
+        event.target.closest('.main-sidebar a[data-toggle="tab"]');
+      if (!link || link.parentElement && link.parentElement.classList.contains("active")) return;
+      var pane = paneOf(link);
+      if (!pane) return;
+      Promise.resolve().then(function () {
+        if (pane.classList.contains("active")) report(pane, willShow, "event");
+      });
+    }, true);
+    // A page shown another way (the start page, a link): measured once shown.
+    window.jQuery(document).on(
+      "shown.bs.tab.cerebroPageOutputs",
+      '.main-sidebar a[data-toggle="tab"]',
+      function (event) {
+        var pane = paneOf(event.target);
+        Promise.resolve().then(function () {
+          if (pane && pane.classList.contains("active")) report(pane, hasSize);
+        });
+      }
+    );
+  }
+  ready(installPageOutputVisibility);
 
   ready(function () {
     var body = document.body;
@@ -438,7 +609,7 @@
             updateAnnounced = true;
             announce("Updating content");
           }
-        }, 120);
+        }, WAIT_SHOW_MS);
       })
       .on("shiny:value.cerebroMotion shiny:error.cerebroMotion", function (event) {
         finish(event.target);
@@ -499,6 +670,18 @@
 
     function paneName(pane) {
       return pane && pane.id ? pane.id.replace(/^shiny-tab-/, "") : "";
+    }
+    // A canvas page finishes when its canvas paints. A canvas on a hidden
+    // sub-tab (HLA & TCR Motifs opened on Data & QC) never paints, so that
+    // page finishes like any other, on its settled outputs (#270).
+    function waitsForCanvas(pane) {
+      if (!pane || !canvasTabs.has(paneName(pane))) return false;
+      var hosts = pane.querySelectorAll('[id$="_cell_view_host"]');
+      if (!hosts.length) return true;
+      return Array.prototype.some.call(hosts, function (host) {
+        var subTab = host.closest('.tab-pane:not([id^="shiny-tab-"])');
+        return !subTab || subTab.classList.contains('active');
+      });
     }
     function pageLabel(pane) {
       return ({ overview: 'Projection', geneExpression: 'Gene expression',
@@ -582,13 +765,19 @@
         var img = element.querySelector('img');
         return !!img && img.complete && img.naturalWidth > 0;
       }
+      if (element.classList.contains('shiny-html-output') &&
+          element.classList.contains('cerebro-result-slot')) {
+        return element.children.length > 0 || element.textContent.trim().length > 0;
+      }
       return true;
     }
     function ownsOutput(pane, element) {
       if (!localCompletion(pane)) return true;
       if (!element.getClientRects().length) return false;
       return paneName(pane) !== 'groups' || element.id === 'groups_controls_UI' ||
-        element.id === 'groups_by_other_group_plot' || element.id === 'groups_by_other_group_table';
+        element.id === 'groups_by_other_group_plot' ||
+        element.id === 'groups_by_other_group_table_UI' ||
+        element.id === 'groups_by_other_group_table';
     }
     function localResultSettled(pane) {
       var phase = window.CerebroDatasetContext && window.CerebroDatasetContext.phase();
@@ -617,7 +806,7 @@
       if (!outputSettled(slot)) return false;
       // A renderUI value is only the start: all mounted, visible child outputs
       // must also finish. In particular a DT value is not a completed draw.
-      return Array.from(pane.querySelectorAll('.shiny-bound-output')).every(function (element) {
+      return Array.from(pane.querySelectorAll('.shiny-bound-output, .datatables.html-widget-output')).every(function (element) {
         return !element.getClientRects().length || outputSettled(element);
       });
     }
@@ -670,9 +859,14 @@
       loader.classList.remove("is-visible");
       // Show the card only for a page that is still loading: one whose
       // outputs have arrived is about to finish, so look again shortly instead
-      // of covering content that is already on screen.
+      // of covering content that is already on screen. 400 ms, not less: most
+      // pages finish by ~600 ms, and an earlier card flashed over content that
+      // was about to appear. A page that has painted its main content is
+      // ready (finish(): cerebro:cell-view-ready or a complete
+      // cerebro:linkedviews-ready for canvas pages, settled outputs for the
+      // rest), which cancels this timer; the ready check is a backstop.
       var showWhenStillLoading = function () {
-        if (pane !== activePane) return;
+        if (pane !== activePane || window.CerebroPageLifecycle.isReady(pane)) return;
         if (finishUnderway()) {
           showTimer = window.setTimeout(showWhenStillLoading, 100);
           return;
@@ -681,7 +875,7 @@
         loader.hidden = false;
         loader.classList.add("is-visible");
       };
-      showTimer = window.setTimeout(showWhenStillLoading, 180);
+      showTimer = window.setTimeout(showWhenStillLoading, WAIT_SHOW_MS);
       slowTimer = window.setTimeout(function () {
         if (pane === activePane) {
           showDetail("Still loading " + pageLabel(pane) + "…");
@@ -690,7 +884,7 @@
     }
     function scheduleFinish(pane) {
       if (!pane || pane !== currentPane() ||
-          canvasTabs.has(paneName(pane))) return;
+          waitsForCanvas(pane)) return;
       if (localCompletion(pane)) {
         if (pane !== activePane || localFinishPending || !localResultSettled(pane)) return;
         localFinishPending = true;
@@ -783,15 +977,19 @@
       .on("shiny:idle.cerebroPageLoader", function () {
         shinyBusy = false;
         var pane = currentPane();
-        if (!pane || canvasTabs.has(paneName(pane))) return;
+        if (!pane || waitsForCanvas(pane)) return;
         scheduleFinish(pane);
       })
       .on("shiny:value.cerebroPageLoader", function (event) {
-        markDelivered(event.target);
+        if (typeof event.name === "string" && event.name) {
+          delivered.add(event.name);
+        } else {
+          markDelivered(event.target);
+        }
         drawnTables.delete(event.target);
         drawnPlots.delete(event.target);
         var pane = paneFor(event.target);
-        if (pane && pane === currentPane() && !canvasTabs.has(paneName(pane)) && ownsOutput(pane, event.target)) {
+        if (pane && pane === currentPane() && !waitsForCanvas(pane) && ownsOutput(pane, event.target)) {
           cancelScheduledFinish();
           // Shiny fires value before applying it to the DOM.
           window.setTimeout(function () {
@@ -800,7 +998,11 @@
         }
       })
       .on('shiny:outputinvalidated.cerebroPageLoader', function (event) {
-        clearDelivered(event.target);
+        if (typeof event.name === "string" && event.name) {
+          delivered.delete(event.name);
+        } else {
+          clearDelivered(event.target);
+        }
         drawnTables.delete(event.target);
         drawnPlots.delete(event.target);
         if (paneFor(event.target) === activePane && localCompletion(activePane) && ownsOutput(activePane, event.target)) cancelScheduledFinish();
@@ -870,7 +1072,7 @@
     if (content && window.MutationObserver) {
       new MutationObserver(function (records) {
         var pane = activePane;
-        if (!pane || (!localCompletion(pane) && shinyBusy) || canvasTabs.has(paneName(pane))) return;
+        if (!pane || (!localCompletion(pane) && shinyBusy) || waitsForCanvas(pane)) return;
         var changed = records.some(function (record) {
           return pane.contains(record.target) && !loader.contains(record.target);
         });
@@ -888,7 +1090,29 @@
     var HANDLE = ".cerebro-selection-composition-drag";
     var HEADER = ".cerebro-selection-composition-head";
     var SLOT = ".cerebro-selection-composition-slot";
+    var TOGGLE = ".cerebro-selection-composition-toggle";
     var MOBILE = "(max-width: 700px)";
+    // Collapsed, every Composition card is a strip of colour dots, names and
+    // percents. One choice for all pages, kept for the next visit; the cards
+    // are drawn again with each selection, so the body carries it.
+    var COLLAPSED_KEY = "cerebro.composition.collapsed";
+    function setCollapsed(collapsed) {
+      document.body.classList.toggle("cerebro-composition-collapsed", collapsed);
+      try {
+        window.localStorage.setItem(COLLAPSED_KEY, collapsed ? "1" : "0");
+      } catch (ignore) {}
+      scheduleClamp();
+    }
+    try {
+      if (window.localStorage.getItem(COLLAPSED_KEY) === "1") {
+        document.body.classList.add("cerebro-composition-collapsed");
+      }
+    } catch (ignore) {}
+    document.addEventListener("click", function (event) {
+      if (!(event.target.closest && event.target.closest(TOGGLE))) return;
+      event.preventDefault();
+      setCollapsed(!document.body.classList.contains("cerebro-composition-collapsed"));
+    });
     var EDGE = 8;
     var drag = null;
     var clampPending = false;
@@ -952,6 +1176,7 @@
     document.addEventListener("pointerdown", function (event) {
       var header = event.target.closest && event.target.closest(HEADER);
       if (!header || event.button !== 0 || isMobile()) return;
+      if (event.target.closest(TOGGLE)) return;
       var slot = header.closest(SLOT);
       if (!slot || !slot.getClientRects().length) return;
       pin(slot);
@@ -1010,6 +1235,57 @@
     }
   });
 
+  // Colour management makes a colour picker for every level of every group:
+  // hundreds of them, which the browser took more than a second to make at
+  // once. The page sends them pending (color_picker() in
+  // color_management/server.R); each is made a picker when it comes within
+  // 300 px of the screen. A level without one keeps its default colour.
+  ready(function () {
+    if (!window.IntersectionObserver || !window.jQuery) return;
+    function activate(input) {
+      if (!input.classList.contains("cerebro-colour-pending") ||
+          !document.body.contains(input)) return;
+      // The picker's script arrives with the page's HTML; until it runs the
+      // colour binding finds nothing, and the input would be bound as text.
+      if (!window.jQuery.fn.colourpicker || !window.Shiny ||
+          !window.Shiny.bindAll || !window.Shiny.initializeInputs) {
+        window.setTimeout(function () { activate(input); }, 50);
+        return;
+      }
+      input.classList.remove("cerebro-colour-pending");
+      // a button until now, which no binding takes (Shiny binds, and marks as
+      // initialised, every text input it is given)
+      input.type = "text";
+      input.classList.add("shiny-colour-input");
+      // initialize (the picker itself), then bind, as Shiny does for new HTML
+      window.Shiny.initializeInputs(input.parentElement);
+      window.Shiny.bindAll(input.parentElement);
+    }
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        observer.unobserve(entry.target);
+        activate(entry.target);
+      });
+    }, { rootMargin: "300px 0px" });
+    function watch(tries) {
+      var pending = document.querySelectorAll(
+        "#color_assignments_UI input.cerebro-colour-pending"
+      );
+      if (!pending.length) {
+        // The value arrives before its HTML is in the page.
+        if (tries > 0) window.requestAnimationFrame(function () { watch(tries - 1); });
+        return;
+      }
+      for (var i = 0; i < pending.length; i++) observer.observe(pending[i]);
+    }
+    window.jQuery(document).on("shiny:value", function (event) {
+      if (event.name !== "color_assignments_UI") return;
+      // the pickers of the page it replaces are gone
+      observer.disconnect();
+      watch(20);
+    });
+  });
   ready(function () {
     var overlay = null;
     var startedAt = 0;
@@ -1090,7 +1366,14 @@
         element.hidden = false;
         // Avoid a flash for cached or near-instant loads. The transparent layer
         // still blocks interaction with the outgoing dataset while waiting.
-        revealTimer = window.setTimeout(function () {
+        revealTimer = window.setTimeout(function reveal() {
+          // The startup cover owns the screen. Keep the card back until it is
+          // gone, so a load that ends under the cover is never shown (no flash
+          // as the cover fades) and one that outlasts it appears normally.
+          if (document.documentElement.classList.contains("cerebro-starting")) {
+            revealTimer = window.setTimeout(reveal, 50);
+            return;
+          }
           revealTimer = null;
           visibleAt = window.performance.now();
           element.classList.add("is-visible");
@@ -1223,4 +1506,37 @@
       document.documentElement.classList.remove("cerebro-resizing");
     }, 300);
   });
+
+  // The "i" after a Preferences switch: a click (or Enter / Space) keeps its
+  // help bubble open until a click elsewhere or Escape. It sits inside the
+  // switch's label, so the click must not toggle the switch.
+  function setPreferenceHelp(row, open) {
+    row.classList.toggle("is-open", open);
+    var info = row.querySelector(".cerebro-pref-info");
+    if (info) info.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+  function closePreferenceHelp(except) {
+    document.querySelectorAll(".cerebro-preference.is-open").forEach(function (row) {
+      if (row !== except) setPreferenceHelp(row, false);
+    });
+  }
+  function togglePreferenceHelp(event) {
+    var info = event.target.closest && event.target.closest(".cerebro-pref-info");
+    if (!info) {
+      if (event.type === "click") closePreferenceHelp(null);
+      return;
+    }
+    if (event.type === "keydown" && event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    event.stopPropagation();
+    var row = info.closest(".cerebro-preference");
+    if (!row) return;
+    closePreferenceHelp(row);
+    setPreferenceHelp(row, !row.classList.contains("is-open"));
+  }
+  document.addEventListener("click", togglePreferenceHelp, true);
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape") closePreferenceHelp(null);
+    else togglePreferenceHelp(event);
+  }, true);
 }());
