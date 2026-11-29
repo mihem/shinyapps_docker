@@ -1,4 +1,9 @@
 # Shiny Server does not pass the container's environment to apps, so the demo's
-# large dataset is configured here. R reads this file from the app directory.
-# The path is inside the container; see docker-compose.yml (../ren-data -> /data/ren).
-CEREBRO_REN_DEMO_CRB=/data/ren/cerebro-v3/cerebro_ren_covid_1.46m.crb
+# large datasets are configured here. R reads this file from the app directory.
+# The paths are inside the container; see docker-compose.yml
+# (../demo-data -> /data/demo).
+CEREBRO_REN_DEMO_CRB=/data/demo/ren/cerebro_ren_covid_1.46m.crb
+CEREBRO_ALLEN_DEMO_CRB=/data/demo/allen/cerebro_allen_merfish.crb
+CEREBRO_EAE_DEMO_CRB=/data/demo/eae/cerebro_kukanja_eae.crb
+CEREBRO_MS_DEMO_CRB=/data/demo/ms/cerebro_kukanja_ms.crb
+CEREBRO_XENIUM_PRIME_DEMO_CRB=/data/demo/xenium-prime/cerebro_xenium_prime.crb

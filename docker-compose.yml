@@ -11,9 +11,10 @@ services:
       # visible inside the container.
       # Adjust the source path to wherever the repo is cloned on the server.
       - ./apps:/srv/shiny-server/shiny:ro
-      # Large demo dataset (Ren et al. COVID-19 atlas, ~28 GB). Not in git;
-      # lives next to the repo on the server. See README "Demo large dataset".
-      - ../ren-data:/data/ren:ro
+      # Large demo data sets (Ren et al. COVID-19 atlas, Allen MERFISH, Kukanja
+      # EAE and MS, Xenium Prime 5K), one folder each. Not in git; they live
+      # next to the repo on the server. See README "Demo large datasets".
+      - ../demo-data:/data/demo:ro
       # Shiny Server configuration: the image default plus a location for the
       # demo, whose R process is kept running (app_idle_timeout 0).
       - ./shiny-server.conf:/etc/shiny-server/shiny-server.conf:ro

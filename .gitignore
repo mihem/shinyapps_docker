@@ -15,6 +15,7 @@ renv/local/
 **/*.rds
 apps/human_dura_atlas/private-data/
 apps/human_dura_atlas/spatial-assets/
+apps/demo/spatial-assets/
 
 # ── Credentials / secrets ─────────────────────────────────────────────────────
 **/*.sqlite
@@ -22,6 +23,7 @@ viewer-auth.env
 
 # ── Cached / generated runtime data (not source code) ────────────────────────
 apps/btki/data/
+apps/*/restart.txt
 
 # ── R session artifacts ───────────────────────────────────────────────────────
 .Rhistory

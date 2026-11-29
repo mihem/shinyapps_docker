@@ -26,7 +26,7 @@ Interactive single-cell transcriptomics atlases and analysis tools, served via S
 | [btki](https://osmzhlab.uni-muenster.de/shiny/btki/) | BTKi therapy — PBMC and CSF analysis dashboard |
 | [ns](https://osmzhlab.uni-muenster.de/shiny/ns/) | Neurosarcoidosis vs. MS classifier |
 | [human_dura_atlas](https://osmzhlab.uni-muenster.de/shiny/human_dura_atlas/) | Human dura atlas with single-nucleus and spatial data (login required) |
-| [demo](https://osmzhlab.uni-muenster.de/shiny/demo/) | CerebroNexus demo: sample single-cell and spatial data sets plus the Ren et al. COVID-19 atlas (1.46M cells) |
+| [demo](https://osmzhlab.uni-muenster.de/shiny/demo/) | CerebroNexus demo: sample single-cell and spatial data sets plus the Ren et al. COVID-19 atlas (1.46M cells), the Allen MERFISH atlas (3.9M cells), Kukanja et al. EAE and MS spinal cord and Xenium Prime 5K mouse brain |
 
 Cerebro-based apps use [cerebroApp](https://github.com/romanhaa/cerebroApp) / [cerebroAppLite](https://github.com/mihem/cerebroAppLite).
 
@@ -117,24 +117,50 @@ and `400` for `private-data/auth/credentials.sqlite`. Parent directories must be
 traversable by that user. Git does not preserve ownership or these permissions.
 See the [authentication deployment notes](apps/human_dura_atlas/viewer/AUTHENTICATION-DEPLOYMENT.md).
 
-### Demo large dataset (Ren et al. COVID-19 atlas)
+### Demo large datasets
 
 The `demo` app is a copy of CerebroNexus `inst/` (app.R, viewer/, extdata/; the
 HLA core `R/hla_*.R` is copied to `viewer/hla_tcr_motifs/core/`). The small
 sample `.crb` files are git-ignored like all `.crb` files and must be copied to
 the server separately. Their provenance is documented in CerebroNexus
-`data-raw/DATASETS.md`. The Ren dataset (a `.crb` with an adjacent `.h5`, ~28 GB)
-lives outside the repository, in a `ren-data/` directory next to the checkout,
-and is mounted read-only as `/data/ren` (see `docker-compose.yml`).
-`apps/demo/.Renviron` points `CEREBRO_REN_DEMO_CRB` at it, because Shiny Server
-does not pass container environment variables to apps. Upload or resume it from
-the machine that holds the prepared data (`run-demo.R --data=ren` in CerebroNexus):
+`data-raw/DATASETS.md`.
+
+The large data sets live outside the repository, one folder each in a
+`demo-data/` directory next to the checkout, mounted read-only as `/data/demo`
+(see `docker-compose.yml`):
+
+| Folder | Data set |
+|---|---|
+| `ren` | Ren et al. COVID-19 atlas (1.46M cells, TCR/BCR; ~28 GB) |
+| `allen` | Allen whole mouse brain MERFISH (59 sections, 3.9M cells) |
+| `eae` | Kukanja et al. 2024 mouse EAE spinal cord, in situ sequencing (44 sections) |
+| `ms` | Kukanja et al. 2024 human MS spinal cord, Xenium (6 sections) |
+| `xenium-prime` | 10x Xenium Prime 5K mouse brain |
+
+Each folder holds a `.crb` with its adjacent `.h5` and its `.viewer` Viewer
+Pack (EAE and MS also `<name>.pictures/`), as CerebroNexus
+`run-demo.R --data=ren,allen,eae,ms,xenium-prime --prepare-only` writes them.
+Build the Viewer Pack with the CerebroNexus version the demo runs
+(`buildViewerPack(<crb>, overwrite = TRUE)`). `apps/demo/.Renviron` names each
+`.crb`, because Shiny Server does not pass container environment variables to
+apps. Upload or resume a folder from the machine that holds the prepared data:
 
 ```bash
 rsync -a --append-verify --partial --info=progress2 --chmod=D755,F644 \
   -e "ssh -o ControlMaster=no -o ControlPath=none" \
-  <prepared-ren-dir>/ <user>@<server>:<path-to>/ren-data/
+  <prepared-dir>/ <user>@<server>:<path-to>/demo-data/<folder>/
 ```
+
+The Viewer serves a section picture only from its own app folder and links the
+EAE and MS pictures there at startup. `apps/` is mounted read-only, so copy them
+beforehand (git-ignored); the Viewer then finds them and skips the link:
+
+```bash
+rsync -a --chmod=D755,F644 ../demo-data/eae/cerebro_kukanja_eae.pictures/ \
+  apps/demo/spatial-assets/demo-large/cerebro_kukanja_eae/
+```
+
+(the same for `ms`, `cerebro_kukanja_ms`).
 
 Changing the volume list needs `docker compose up -d` (recreates the container).
 
