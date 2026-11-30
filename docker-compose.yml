@@ -29,3 +29,48 @@ services:
       timeout: 2m
       start_period: 1m
       start_interval: 10s
+
+  # The examples-only CerebroNexus Builder for public demonstrations. Its own
+  # container, so a visitor's build cannot reach the other apps or their data
+  # and cannot use more than its limits. See README "Builder demonstration".
+  builder:
+    image: shinyapps_builder:local
+    build: ./builder
+    restart: unless-stopped
+    # Shiny Server itself, without the image's s6 init (which needs a
+    # writable file system); tini reaps finished processes.
+    command: ["shiny-server"]
+    init: true
+    # Reachable only from the host, i.e. through the reverse proxy.
+    ports:
+      - "127.0.0.1:3839:3838"
+    volumes:
+      - ./builder/app.R:/srv/builder/app.R:ro
+      - ./builder/shiny-server.conf:/etc/shiny-server/shiny-server.conf:ro
+    # Nothing in the image can be changed; builds go to /tmp. Its size is only
+    # a ceiling (what is written counts towards the memory limit), but the
+    # Builder loads a dataset only while /tmp has at least 1 GiB free.
+    read_only: true
+    tmpfs:
+      - /tmp:size=3g,mode=1777
+      - /var/log/shiny-server:size=64m,mode=1777
+      - /var/lib/shiny-server:size=16m,mode=1777
+    mem_limit: 10g
+    memswap_limit: 10g
+    cpus: 4
+    # Lower priority than the other apps when both want CPU (default 1024).
+    cpu_shares: 512
+    pids_limit: 1024
+    # Shiny Server and the app run as the user "shiny" (run_as in
+    # builder/shiny-server.conf), with no root and no capabilities.
+    user: shiny
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Its own network: no route to the other containers.
+    networks:
+      - builder
+
+networks:
+  builder:
