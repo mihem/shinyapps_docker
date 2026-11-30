@@ -27,6 +27,7 @@ Interactive single-cell transcriptomics atlases and analysis tools, served via S
 | [ns](https://osmzhlab.uni-muenster.de/shiny/ns/) | Neurosarcoidosis vs. MS classifier |
 | [human_dura_atlas](https://osmzhlab.uni-muenster.de/shiny/human_dura_atlas/) | Human dura atlas with single-nucleus and spatial data (login required) |
 | [demo](https://osmzhlab.uni-muenster.de/shiny/demo/) | CerebroNexus demo: sample single-cell and spatial data sets plus the Ren et al. COVID-19 atlas (1.46M cells), the Allen MERFISH atlas (3.9M cells), Kukanja et al. EAE and MS spinal cord and Xenium Prime 5K mouse brain |
+| [builder](https://osmzhlab.uni-muenster.de/shiny/builder/) | CerebroNexus Builder with its bundled examples: configure, build and download a Viewer app (no uploads) |
 
 Cerebro-based apps use [cerebroApp](https://github.com/romanhaa/cerebroApp) / [cerebroAppLite](https://github.com/mihem/cerebroAppLite).
 
@@ -47,6 +48,7 @@ shinyapps_docker/
 │   ├── ns/
 │   ├── human_dura_atlas/
 │   └── ...
+├── builder/              # Examples-only CerebroNexus Builder (own container)
 ├── 1_cerebro_host.R      # Helper: scaffold a new cerebroAppLite app
 └── 2_cerebro_h5.R        # Helper: convert .crb expression matrix to HDF5
 ```
@@ -163,6 +165,51 @@ rsync -a --chmod=D755,F644 ../demo-data/eae/cerebro_kukanja_eae.pictures/ \
 (the same for `ms`, `cerebro_kukanja_ms`).
 
 Changing the volume list needs `docker compose up -d` (recreates the container).
+
+### Builder demonstration
+
+The `builder` service runs the CerebroNexus Builder in examples-only mode
+(`builder/app.R`): visitors load the bundled examples, build them and download
+the result as a `.zip`; uploads, server folders and Projects are off. It runs
+in its own container, so a visitor's build cannot reach the other apps or
+their data:
+
+- image `shinyapps_builder:local`, built on the server from `builder/Dockerfile`
+  (the pinned Shiny image plus CerebroNexus from a release tag); not pushed;
+- Shiny Server runs as the user `shiny` without capabilities, on a read-only
+  file system, with its own network and no data mounts;
+- limits: 10 GB memory, 4 CPUs at lower priority than the other apps, 1024
+  processes, 3 visitors at a time (a further visitor is told it is busy). One
+  visitor with all three examples needs about 2.5–3 GB and two cores while
+  building;
+- `/tmp` is a 3 GB tmpfs: builds go there, and the Builder loads a dataset
+  only while it has at least 1 GiB free.
+
+The package leaves out the larger examples and would download them on first
+use; the read-only container could not store them, so `builder/Dockerfile`
+downloads them into the image. Update to a new CerebroNexus release (only the
+Builder restarts):
+
+```bash
+# in builder/Dockerfile: ARG CEREBRONEXUS=github::mihem/CerebroNexus@v<version>
+docker compose build builder
+docker compose up -d builder
+```
+
+Both containers publish their port on `127.0.0.1` only (`3838` for the apps,
+`3839` for the Builder), so they are reachable only through the reverse proxy.
+The proxy forwards `/shiny/builder` before `/shiny` and caps request bodies,
+e.g. for Apache:
+
+```apache
+<Location /shiny/builder>
+    LimitRequestBody 1048576
+</Location>
+ProxyPass        /shiny/builder http://127.0.0.1:3839/shiny/builder
+ProxyPassReverse /shiny/builder http://127.0.0.1:3839/shiny/builder
+ProxyPass        /shiny http://127.0.0.1:3838/shiny
+ProxyPassReverse /shiny http://127.0.0.1:3838/shiny
+```
 
 ### After adding a new R package
 
