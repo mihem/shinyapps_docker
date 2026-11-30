@@ -4,7 +4,8 @@ services:
     build: .
     restart: unless-stopped
     ports:
-      - "3838:3838"
+      # Reachable only from the host, i.e. through the reverse proxy.
+      - "127.0.0.1:3838:3838"
     volumes:
       # Bind-mount only the apps/ subdirectory so that repo infrastructure
       # files (Dockerfile, renv.lock, docker-compose.yml, etc.) are not
