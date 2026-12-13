@@ -15,8 +15,7 @@ Interactive single-cell transcriptomics atlases and analysis tools, served via S
 | [cerebro_meninges_mouse](https://osmzhlab.uni-muenster.de/shiny/cerebro_meninges_mouse/) | Single-cell atlas of the dura from mice |
 | [cerebro_meninges_rat](https://osmzhlab.uni-muenster.de/shiny/cerebro_meninges_rat/) | Single-cell atlas of the meninges from rat |
 | [cerebro_pcnsl](https://osmzhlab.uni-muenster.de/shiny/cerebro_pcnsl/) | Single-cell atlas of primary CNS B-cell lymphoma |
-| [cerebro_pns_atlas](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_atlas/) | Single nuclei sural nerve atlas |
-| [cerebro_pns_atlas_nexus](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_atlas_nexus/) | Single nuclei sural nerve atlas and its Xenium spatial data on CerebroNexus (replaces `cerebro_pns_atlas`) |
+| [cerebro_pns_atlas](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_atlas/) | Single nuclei sural nerve atlas and its Xenium spatial data on CerebroNexus |
 | [cerebro_pns_naive](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_naive/) | Single-cell atlas of peripheral nerve (naive mice) |
 | [cerebro_pns_nodicam](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_nodicam/) | Single-cell atlas of peripheral nerve (NOD ICAM-1 deficient) |
 | [cerebro_stroke](https://osmzhlab.uni-muenster.de/shiny/cerebro_stroke/) | Single-cell atlas of leukocytes in murine experimental stroke |
@@ -169,9 +168,10 @@ Changing the volume list needs `docker compose up -d` (recreates the container).
 
 ### Sural nerve atlas on CerebroNexus
 
-`cerebro_pns_atlas_nexus` is a `CerebroNexus::createShinyApp()` bundle of the
-sural nerve atlas; `cerebro_pns_atlas` is the earlier cerebroAppLite version of
-the same data. The bundle's `app.R`, `viewer/` and `extdata/` are in git; its
+`cerebro_pns_atlas` is a `CerebroNexus::createShinyApp()` bundle of the
+sural nerve atlas. It replaced the earlier cerebroAppLite app of the same
+name and the TissUUmaps export of the Xenium sections. The bundle's
+`app.R`, `viewer/` and `extdata/` are in git; its
 `cerebro_config.rds` and `private-data/` (`.crb`, Viewer Pack and the H5
 matrix) are not and must be copied to the server.
 
@@ -189,7 +189,7 @@ obj$setExpressionBackend(
 saveCerebro(obj, "pns_atlas.crb") # next to the H5; also writes the Viewer Pack
 createShinyApp(
   cerebro_data = c("Sural nerve atlas" = "pns_atlas.crb"),
-  result_dir = "cerebro_pns_atlas_nexus",
+  result_dir = "cerebro_pns_atlas",
   welcome_message = "<p>...</p><p>...</p>", # paragraphs only, see below
   point_size = 1,
   point_opacity = 0.3,
@@ -214,6 +214,12 @@ nuclei. The TissUUmaps scales (1.6 or 1.7, no shift) are off by up to
 with `flip_y = TRUE` in `spatial_image_settings`. Pass
 `initial_dataset = "Sural nerve atlas"`: otherwise the app opens the smaller
 `.crb`, which is the Xenium one.
+
+The Xenium data set has a second projection, `atlas_umap`, which is the
+default one: each cell sits on the snRNA-seq atlas UMAP, on a nucleus among
+its 30 nearest atlas neighbours. For Linked views, which otherwise prefers a
+projection named `umap`, pass
+`cerebro_options$viewer_content[["Sural nerve Xenium"]]$default_projection = "atlas_umap"`.
 
 The Data info page styles the welcome message itself: give it one or two plain
 `<p>` paragraphs (the publication, the data, the links), without a heading,
