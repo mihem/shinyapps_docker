@@ -200,14 +200,18 @@ createShinyApp(
 )
 ```
 
-The second data set, "Sural nerve Xenium", holds the 8 Xenium sections (99
-genes) as one `.crb` with one FOV per section, and the cell types transferred
-from the snRNA-seq atlas. Four sections have an H&E image in `spatial-assets/`,
-which is not in git either. Each image is registered to its cells as in the
-earlier TissUUmaps viewer: 1.6 pixels of the full-size image per micron from
-its origin. In `createShinyApp()` that is
-`bounds = c(xmin = 0, xmax = width / 1.6, ymin = 0, ymax = height / 1.6)` per
-image, with `flip_y = TRUE` in `spatial_image_settings`. Pass
+The second data set, "Sural nerve Xenium", holds the four Xenium sections
+with a post-Xenium H&E stain (S01, S14, S24, S30; 99 genes) as one `.crb`
+with one FOV per section, and the cell type groups transferred from the
+snRNA-seq atlas. The H&E images are in `spatial-assets/`, which is not in git
+either. The scale of each image differs (1.595 to 1.65 pixels of the
+full-size image per micron), and so does a shift of up to 75 µm. Both were
+fitted per section by matching the cell centroids to the hematoxylin-stained
+nuclei. The TissUUmaps scales (1.6 or 1.7, no shift) are off by up to
+100 µm. If the image's pixel is `scale * (micron + shift)`, then in
+`createShinyApp()` the image gets
+`bounds = c(xmin = -shift_x, xmax = width / scale - shift_x, ymin = -shift_y, ymax = height / scale - shift_y)`,
+with `flip_y = TRUE` in `spatial_image_settings`. Pass
 `initial_dataset = "Sural nerve atlas"`: otherwise the app opens the smaller
 `.crb`, which is the Xenium one.
 
