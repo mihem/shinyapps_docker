@@ -877,8 +877,6 @@ hla_is_typing_table <- function (x)
     is.data.frame(x) && all(HLA_TYPING_COLUMNS %in% colnames(x))
 }
 
-HLA_LAYOUT_SEED <- 42L
-
 hla_lineage_column_score <- function (values) 
 {
     v <- as.character(values)
@@ -957,28 +955,45 @@ HLA_MOTIF_INITIAL_BIN_TARGET <- 1750
 
 HLA_MOTIF_INITIAL_TARGET <- 12000
 
-hla_motif_layout <- function (graph, seed = HLA_LAYOUT_SEED) 
+hla_motif_layout <- function (graph) 
 {
     if (!hla_motif_graph_ok(graph)) {
         return(NULL)
     }
-    had_seed <- exists(".Random.seed", envir = globalenv(), inherits = FALSE)
-    old_seed <- if (had_seed) {
-        get(".Random.seed", envir = globalenv(), inherits = FALSE)
-    }
-    else {
-        NULL
-    }
-    on.exit({
-        if (had_seed) {
-            assign(".Random.seed", old_seed, envir = globalenv())
-        } else if (exists(".Random.seed", envir = globalenv(), 
-            inherits = FALSE)) {
-            rm(".Random.seed", envir = globalenv())
+    membership <- igraph::components(graph)$membership
+    members <- unname(split(seq_along(membership), membership))
+    members <- members[order(-lengths(members), vapply(members, 
+        `[`, integer(1), 1L))]
+    pieces <- lapply(members, function(index) {
+        if (length(index) == 1L) {
+            return(matrix(0, 1L, 2L))
         }
-    }, add = TRUE)
-    set.seed(seed)
-    igraph::layout_components(graph, layout = igraph::layout_with_fr)
+        part <- igraph::induced_subgraph(graph, index)
+        xy <- igraph::layout_with_kk(part, coords = igraph::layout_in_circle(part))
+        sweep(xy, 2L, apply(xy, 2L, min))
+    })
+    widths <- vapply(pieces, function(xy) max(xy[, 1L]), numeric(1))
+    heights <- vapply(pieces, function(xy) max(xy[, 2L]), numeric(1))
+    gap <- 1
+    row_width <- max(widths, sqrt(sum((widths + gap) * (heights + 
+        gap))))
+    layout <- matrix(NA_real_, igraph::vcount(graph), 2L)
+    x <- 0
+    top <- 0
+    row_height <- 0
+    for (k in seq_along(pieces)) {
+        if (x > 0 && x + widths[[k]] > row_width) {
+            x <- 0
+            top <- top - row_height - gap
+            row_height <- 0
+        }
+        layout[members[[k]], 1L] <- pieces[[k]][, 1L] + x
+        layout[members[[k]], 2L] <- pieces[[k]][, 2L] + top - 
+            heights[[k]]
+        x <- x + widths[[k]] + gap
+        row_height <- max(row_height, heights[[k]])
+    }
+    layout
 }
 
 HLA_MOTIF_MAX_BIN <- 2500L
