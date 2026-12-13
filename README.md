@@ -16,7 +16,7 @@ Interactive single-cell transcriptomics atlases and analysis tools, served via S
 | [cerebro_meninges_rat](https://osmzhlab.uni-muenster.de/shiny/cerebro_meninges_rat/) | Single-cell atlas of the meninges from rat |
 | [cerebro_pcnsl](https://osmzhlab.uni-muenster.de/shiny/cerebro_pcnsl/) | Single-cell atlas of primary CNS B-cell lymphoma |
 | [cerebro_pns_atlas](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_atlas/) | Single nuclei sural nerve atlas |
-| [cerebro_pns_atlas_nexus](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_atlas_nexus/) | Single nuclei sural nerve atlas on CerebroNexus (replaces `cerebro_pns_atlas`) |
+| [cerebro_pns_atlas_nexus](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_atlas_nexus/) | Single nuclei sural nerve atlas and its Xenium spatial data on CerebroNexus (replaces `cerebro_pns_atlas`) |
 | [cerebro_pns_naive](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_naive/) | Single-cell atlas of peripheral nerve (naive mice) |
 | [cerebro_pns_nodicam](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_nodicam/) | Single-cell atlas of peripheral nerve (NOD ICAM-1 deficient) |
 | [cerebro_stroke](https://osmzhlab.uni-muenster.de/shiny/cerebro_stroke/) | Single-cell atlas of leukocytes in murine experimental stroke |
@@ -199,6 +199,17 @@ createShinyApp(
   )
 )
 ```
+
+The second data set, "Sural nerve Xenium", holds the 8 Xenium sections (99
+genes) as one `.crb` with one FOV per section, and the cell types transferred
+from the snRNA-seq atlas. Four sections have an H&E image in `spatial-assets/`,
+which is not in git either. Each image is registered to its cells as in the
+earlier TissUUmaps viewer: 1.6 pixels of the full-size image per micron from
+its origin. In `createShinyApp()` that is
+`bounds = c(xmin = 0, xmax = width / 1.6, ymin = 0, ymax = height / 1.6)` per
+image, with `flip_y = TRUE` in `spatial_image_settings`. Pass
+`initial_dataset = "Sural nerve atlas"`: otherwise the app opens the smaller
+`.crb`, which is the Xenium one.
 
 The Data info page styles the welcome message itself: give it one or two plain
 `<p>` paragraphs (the publication, the data, the links), without a heading,
