@@ -16,6 +16,7 @@ Interactive single-cell transcriptomics atlases and analysis tools, served via S
 | [cerebro_meninges_rat](https://osmzhlab.uni-muenster.de/shiny/cerebro_meninges_rat/) | Single-cell atlas of the meninges from rat |
 | [cerebro_pcnsl](https://osmzhlab.uni-muenster.de/shiny/cerebro_pcnsl/) | Single-cell atlas of primary CNS B-cell lymphoma |
 | [cerebro_pns_atlas](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_atlas/) | Single nuclei sural nerve atlas |
+| [cerebro_pns_atlas_nexus](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_atlas_nexus/) | Single nuclei sural nerve atlas on CerebroNexus (replaces `cerebro_pns_atlas`) |
 | [cerebro_pns_naive](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_naive/) | Single-cell atlas of peripheral nerve (naive mice) |
 | [cerebro_pns_nodicam](https://osmzhlab.uni-muenster.de/shiny/cerebro_pns_nodicam/) | Single-cell atlas of peripheral nerve (NOD ICAM-1 deficient) |
 | [cerebro_stroke](https://osmzhlab.uni-muenster.de/shiny/cerebro_stroke/) | Single-cell atlas of leukocytes in murine experimental stroke |
@@ -165,6 +166,48 @@ rsync -a --chmod=D755,F644 ../demo-data/eae/cerebro_kukanja_eae.pictures/ \
 (the same for `ms`, `cerebro_kukanja_ms`).
 
 Changing the volume list needs `docker compose up -d` (recreates the container).
+
+### Sural nerve atlas on CerebroNexus
+
+`cerebro_pns_atlas_nexus` is a `CerebroNexus::createShinyApp()` bundle of the
+sural nerve atlas; `cerebro_pns_atlas` is the earlier cerebroAppLite version of
+the same data. The bundle's `app.R`, `viewer/` and `extdata/` are in git; its
+`cerebro_config.rds` and `private-data/` (`.crb`, Viewer Pack and the H5
+matrix) are not and must be copied to the server.
+
+The 2024 `.crb` kept no expression matrix: the old app attached
+`sc_merge_cerebro.h5` through its options. The H5 already has the layout
+CerebroNexus reads, so it is reused unchanged and only the `.crb` is converted:
+
+```r
+obj <- CerebroNexus:::.readLegacyCerebro("sc_merge_cerebro_h5.crb")
+obj$setExpressionBackend(
+  "h5",
+  location = "sc_merge_cerebro.h5",
+  md5 = unname(tools::md5sum("sc_merge_cerebro.h5"))
+)
+saveCerebro(obj, "pns_atlas.crb") # next to the H5; also writes the Viewer Pack
+createShinyApp(
+  cerebro_data = c("Sural nerve atlas" = "pns_atlas.crb"),
+  result_dir = "cerebro_pns_atlas_nexus",
+  welcome_message = "<p>...</p><p>...</p>", # paragraphs only, see below
+  point_size = 1,
+  point_opacity = 0.3,
+  cerebro_options = list(
+    exclude_trivial_metadata = TRUE,
+    projections_show_hover_info = FALSE
+  )
+)
+```
+
+The Data info page styles the welcome message itself: give it one or two plain
+`<p>` paragraphs (the publication, the data, the links), without a heading,
+`<br>` or inline margins. The Viewer already shows the data set name as the
+heading below it.
+
+To update it to a new CerebroNexus release, run `createShinyApp()` again with
+that release and replace the app folder. A change to the welcome message only
+changes `cerebro_config.rds`; copy it and `touch restart.txt` in the app folder.
 
 ### Builder demonstration
 
