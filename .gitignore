@@ -15,6 +15,7 @@ renv/local/
 **/*.rds
 apps/human_dura_atlas/private-data/
 apps/human_dura_atlas/spatial-assets/
+apps/cerebro_pns_atlas_nexus/private-data/
 apps/demo/spatial-assets/
 
 # ── Credentials / secrets ─────────────────────────────────────────────────────
