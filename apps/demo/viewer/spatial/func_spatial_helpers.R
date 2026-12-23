@@ -6,7 +6,7 @@
 ## unit tests. Keep runtime-only helpers here instead of duplicating them under
 ## R/.
 ##
-## External calls stay namespaced (ape::Moran.I, grDevices::chull, stats::*), so
+## External calls stay namespaced (grDevices::chull, stats::*), so
 ## only the host packages need to be installed, not CerebroNexus itself.
 ##----------------------------------------------------------------------------##
 
@@ -587,135 +587,6 @@ blend_genes_to_rgb <- function(r = NULL, g = NULL, b = NULL) {
   paste0("rgb(", rc, ",", gc, ",", bc, ")")
 }
 
-morans_i <- function(x, y, values, k = 6) {
-  ok <- !is.na(x) & !is.na(y) & !is.na(values)
-  x <- as.numeric(x[ok])
-  y <- as.numeric(y[ok])
-  values <- as.numeric(values[ok])
-  n <- length(values)
-  k <- as.integer(k)
-  if (n < k + 1L || k < 1L) {
-    return(NA_real_)
-  }
-  if (stats::sd(values) == 0) {
-    return(0)
-  }
-  ## Exact k-nearest-neighbour graph via 2D uniform spatial grid bucketing
-  ## (O(n) average time and O(k*n) memory instead of O(n^2) dense matrices).
-  from <- integer(n * k)
-  to <- integer(n * k)
-  rx <- range(x)
-  ry <- range(y)
-  dx <- rx[2L] - rx[1L]
-  dy <- ry[2L] - ry[1L]
-  if (n <= 128L || (dx == 0 && dy == 0)) {
-    dmat <- as.matrix(stats::dist(cbind(x, y)))
-    for (i in seq_len(n)) {
-      di <- dmat[i, ]
-      di[i] <- Inf
-      nn <- order(di)[seq_len(k)]
-      off <- (i - 1L) * k
-      from[off + seq_len(k)] <- i
-      to[off + seq_len(k)] <- nn
-    }
-  } else {
-    g <- max(2L, as.integer(floor(sqrt(n / max(k, 4L)))))
-    gx_n <- if (dx > 0) g else 1L
-    gy_n <- if (dy > 0) g else 1L
-    cell_w <- if (dx > 0) dx / gx_n else Inf
-    cell_h <- if (dy > 0) dy / gy_n else Inf
-    min_step <- min(cell_w, cell_h)
-    gx <- if (dx > 0) {
-      pmin(gx_n, pmax(1L, as.integer(floor((x - rx[1L]) / cell_w)) + 1L))
-    } else {
-      rep(1L, n)
-    }
-    gy <- if (dy > 0) {
-      pmin(gy_n, pmax(1L, as.integer(floor((y - ry[1L]) / cell_h)) + 1L))
-    } else {
-      rep(1L, n)
-    }
-    bucket_id <- gx + (gy - 1L) * gx_n
-    buckets <- split(
-      seq_len(n),
-      factor(bucket_id, levels = seq_len(gx_n * gy_n))
-    )
-    max_ring <- max(gx_n, gy_n)
-    for (i in seq_len(n)) {
-      cx <- gx[[i]]
-      cy <- gy[[i]]
-      xi <- x[[i]]
-      yi <- y[[i]]
-      cand <- integer()
-      for (r in 0L:max_ring) {
-        x0 <- max(1L, cx - r)
-        x1 <- min(gx_n, cx + r)
-        y0 <- max(1L, cy - r)
-        y1 <- min(gy_n, cy + r)
-        if (r == 0L) {
-          ids <- cx + (cy - 1L) * gx_n
-        } else {
-          ids <- integer()
-          if (cy - r >= 1L) {
-            ids <- c(ids, (x0:x1) + (cy - r - 1L) * gx_n)
-          }
-          if (cy + r <= gy_n) {
-            ids <- c(ids, (x0:x1) + (cy + r - 1L) * gx_n)
-          }
-          ym0 <- max(1L, cy - r + 1L)
-          ym1 <- min(gy_n, cy + r - 1L)
-          if (ym0 <= ym1) {
-            if (cx - r >= 1L) {
-              ids <- c(ids, (cx - r) + (ym0:ym1 - 1L) * gx_n)
-            }
-            if (cx + r <= gx_n) {
-              ids <- c(ids, (cx + r) + (ym0:ym1 - 1L) * gx_n)
-            }
-          }
-        }
-        if (length(ids)) {
-          added <- unlist(buckets[ids], use.names = FALSE)
-          if (length(added)) {
-            if (r == 0L) {
-              added <- added[added != i]
-            }
-            if (length(added)) {
-              cand <- c(cand, added)
-            }
-          }
-        }
-        if (length(cand) >= k) {
-          d2 <- (x[cand] - xi)^2 + (y[cand] - yi)^2
-          ord <- order(d2)
-          dk2 <- d2[[ord[[k]]]]
-          min_next_d2 <- (r * min_step)^2
-          if (r == max_ring || dk2 < min_next_d2) {
-            nn <- cand[ord[seq_len(k)]]
-            off <- (i - 1L) * k
-            from[off + seq_len(k)] <- i
-            to[off + seq_len(k)] <- nn
-            break
-          }
-        }
-      }
-    }
-  }
-  ## Symmetrise into an undirected sparse edge list and row-normalise weights
-  ## (algebraically identical to pmax(W, t(W)) / rowSums(...) and ape::Moran.I()).
-  u <- pmin(from, to)
-  v <- pmax(from, to)
-  edge_key <- as.numeric(u) + (as.numeric(v) - 1) * as.numeric(n)
-  keep <- !duplicated(edge_key)
-  u <- u[keep]
-  v <- v[keep]
-  deg <- tabulate(c(u, v), nbins = n)
-  inv_deg <- ifelse(deg > 0L, 1 / deg, 0)
-  z <- values - mean(values)
-  W <- sum(deg > 0L)
-  (n / W) * sum((inv_deg[u] + inv_deg[v]) * z[u] * z[v]) / sum(z^2)
-}
-
-
 spatial_roi_is_specific <- function(value) {
   is.character(value) &&
     length(value) == 1L &&
@@ -1176,32 +1047,31 @@ spatial_roi_section_context <- function(
   )
 }
 
-## The sample the Spatial main controls show for `requested` (the first sample
-## when it is none of them) and the sections showing it, as in the scene
-## (UI_projection_main_parameters.R).
-spatial_sample_sections <- function(requested) {
-  samples <- spatial_section_samples()$values
-  values <- unique(unlist(samples, use.names = FALSE))
-  sample <- if (
+## The samples of a section and the one its single view shows. The Sample
+## field picks among the samples of the section the Sections field shows, so
+## it is needed only when that section holds more than one: it then shows
+## `requested` when the section has it, otherwise its first sample. A section
+## of one sample (or none) is shown whole, with no Sample field: "".
+spatial_section_sample_choice <- function(spatial_name, requested = "") {
+  samples <- if (is.character(spatial_name) && length(spatial_name) == 1L) {
+    as.character(
+      spatial_section_samples()$values[[spatial_name]] %||% character()
+    )
+  } else {
+    character()
+  }
+  sample <- if (length(samples) < 2L) {
+    ""
+  } else if (
     is.character(requested) &&
       length(requested) == 1L &&
-      requested %in% values
+      requested %in% samples
   ) {
     requested
-  } else if (length(values)) {
-    values[[1L]]
   } else {
-    ""
+    samples[[1L]]
   }
-  sections <- names(samples)
-  if (nzchar(sample)) {
-    sections <- sections[vapply(
-      samples,
-      function(section_values) sample %in% section_values,
-      logical(1)
-    )]
-  }
-  list(sample = sample, sections = sections)
+  list(samples = samples, sample = sample)
 }
 
 ## The metadata column a facet is read from: the first of `candidates` that
@@ -2289,4 +2159,29 @@ spatial_grid_stream_keys <- function(stream, aux) {
   part <- stream$part
   stream$part <- function(k) c(part(k), slice(stream$rows_of(k)))
   stream
+}
+
+## A section's cells as a small sample of positions, for the preview card of a
+## section not chosen yet: at most `max` points, spread over the section, with
+## those that have no position left out. `rows` are the cells kept, so a gene's
+## values can be taken from the same ones (spatial_gene_preview_sample()).
+spatial_section_preview_points <- function(coordinates, max = 6000L) {
+  if (
+    !is.data.frame(coordinates) ||
+      !nrow(coordinates) ||
+      !is.numeric(coordinates[["x"]]) ||
+      !is.numeric(coordinates[["y"]])
+  ) {
+    return(NULL)
+  }
+  x <- coordinates[["x"]]
+  y <- coordinates[["y"]]
+  keep <- which(is.finite(x) & is.finite(y))
+  if (length(keep) > max) {
+    keep <- keep[unique(round(seq(1, length(keep), length.out = max)))]
+  }
+  if (!length(keep)) {
+    return(NULL)
+  }
+  list(x = signif(x[keep], 6L), y = signif(y[keep], 6L), rows = keep)
 }

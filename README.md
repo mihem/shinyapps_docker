@@ -159,7 +159,7 @@ beforehand (git-ignored); the Viewer then finds them and skips the link:
 
 ```bash
 rsync -a --chmod=D755,F644 ../demo-data/eae/cerebro_kukanja_eae.pictures/ \
-  apps/demo/spatial-assets/demo-large/cerebro_kukanja_eae/
+  apps/demo/spatial-assets/demo-pictures/cerebro_kukanja_eae.pictures/
 ```
 
 (the same for `ms`, `cerebro_kukanja_ms`).

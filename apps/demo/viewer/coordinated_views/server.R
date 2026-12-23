@@ -1664,6 +1664,36 @@ cv_expression_feedback <- function(ok, rgb = FALSE) {
   })
 }
 
+## Preview of a gene in the Gene(s) list: its values over all cells, as a
+## sample (func_gene_preview.R), for the card cell_views.js draws on a projection.
+observeEvent(input[["coordviews_gene_preview_request"]], {
+  request <- input[["coordviews_gene_preview_request"]]
+  req(
+    is.list(request),
+    length(request[["gene"]]) == 1L,
+    length(request[["key"]]) == 1L,
+    coordviews_visible()
+  )
+  gene <- as.character(request[["gene"]])
+  req(gene %in% getGeneNames())
+  n <- getNumberOfCells()
+  sampled <- expression_gene_preview_sample(
+    cv_gene_values(gene, cells = cv_expression_cells(), n = n)
+  )
+  req(!is.null(sampled), identical(sampled$n, as.integer(n)))
+  session$sendCustomMessage(
+    "expression_gene_preview",
+    c(
+      list(
+        gene = gene,
+        key = as.character(request[["key"]]),
+        dataset_context = viewer_loaded_dataset_context()
+      ),
+      sampled
+    )
+  )
+})
+
 observeEvent(
   list(
     input[["coordviews_gene"]],
@@ -1672,7 +1702,10 @@ observeEvent(
   {
     req(coordviews_visible())
     dataset_context <- viewer_loaded_dataset_context()
-    genes <- unique(input[["coordviews_gene"]])
+    genes <- unique(canonicalGeneSelection(
+      input[["coordviews_gene"]],
+      getGeneNames()
+    ))
     genes <- genes[!is.na(genes) & nzchar(genes)]
     if (length(genes) == 0) {
       session$sendCustomMessage(
@@ -1762,7 +1795,7 @@ observeEvent(
     n <- getNumberOfCells()
     zero <- rep(0L, n)
     chan <- function(id) {
-      g <- input[[id]]
+      g <- canonicalGeneSelection(input[[id]], getGeneNames())
       if (is.null(g) || !nzchar(g)) {
         return(list(v = zero, gene = ""))
       }

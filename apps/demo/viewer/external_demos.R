@@ -45,6 +45,19 @@ viewerAddDemoDataset <- function(
   add_setting("point_size", point_size)
   add_setting("point_opacity", point_opacity)
   add_setting("percentage_cells_to_show", 100)
+  ## Pictures kept beside the CRB (run-demo.R --pictures=external) are passed as
+  ## this data set's spatial images
+  folder <- sub("[.]crb$", ".pictures", path)
+  manifest <- file.path(folder, "pictures.rds")
+  if (file.exists(manifest)) {
+    options <- viewerLinkDemoPictures(
+      options,
+      label,
+      readRDS(manifest),
+      folder,
+      file.path("demo-pictures", basename(folder))
+    )
+  }
   options
 }
 
@@ -63,26 +76,7 @@ viewerAddLargeDemo <- function(
   }
   path <- normalizePath(path, mustWork = FALSE)
   viewerDemoCheckSidecar(path, variable)
-  options <- viewerAddDemoDataset(
-    options,
-    path,
-    label,
-    point_size,
-    point_opacity
-  )
-  ## Section pictures prepared next to the CRB (<name>.pictures/pictures.rds,
-  ## e.g. prepareViewerPicturesKukanja()).
-  pictures <- file.path(sub("[.]crb$", ".pictures", path), "pictures.rds")
-  if (file.exists(pictures)) {
-    options <- viewerLinkDemoPictures(
-      options,
-      label,
-      readRDS(pictures),
-      dirname(pictures),
-      file.path("demo-large", sub("[.]crb$", "", basename(path)))
-    )
-  }
-  options
+  viewerAddDemoDataset(options, path, label, point_size, point_opacity)
 }
 
 viewerAddMillionCellDemo <- function(
@@ -210,39 +204,24 @@ viewerLinkDemoPictures <- function(options, label, images, root, folder) {
   options
 }
 
-## The multi-section Visium demos run-demo.R built with the Builder: each
-## demo.rds (prepareViewerVisiumDemoData()) names its CRB, the picture of every
-## section and the display settings the Builder chose, Spatial opening as the
-## grid. `files` lists them, separated by the path separator.
-##
-## The Viewer serves pictures only from its own spatial-assets folder, so each
-## demo's pictures are linked there (copied where a link cannot be made), under
-## spatial-assets/demo-visium/<CRB name>.
-viewerAddVisiumDemos <- function(
-  options,
-  files = Sys.getenv("CEREBRO_VISIUM_DEMOS", unset = "")
-) {
-  files <- strsplit(files, .Platform$path.sep, fixed = TRUE)[[1L]]
-  for (file in files[nzchar(files)]) {
-    root <- dirname(normalizePath(file, mustWork = TRUE))
-    demo <- readRDS(file)
-    label <- demo$label
-    options <- viewerAddDemoDataset(
-      options,
-      file.path(root, demo$crb),
-      label,
-      demo$point_size %||% 4,
-      demo$point_opacity %||% 1
-    )
-    options <- viewerLinkDemoPictures(
-      options,
-      label,
-      demo$spatial_images,
-      root,
-      file.path("demo-visium", sub("[.]crb$", "", demo$crb))
-    )
-    options[["spatial_image_settings"]][[label]] <- demo$spatial_image_settings
-    options[["viewer_content"]][[label]] <- demo$viewer_content
+viewerAddVisiumDemos <- function(options) {
+  visium_vars <- c(
+    CEREBRO_VISIUM_DLPFC_DEMO_CRB = "Human DLPFC (12 Visium sections)",
+    CEREBRO_VISIUM_MOUSE_BRAIN_DEMO_CRB = "Mouse brain sagittal (4 Visium sections)",
+    CEREBRO_VISIUM_BREAST_DEMO_CRB = "Human breast cancer (2 Visium sections)",
+    CEREBRO_VISIUM_PROSTATE_DEMO_CRB = "Human prostate (2 Visium sections)"
+  )
+  for (var in names(visium_vars)) {
+    path <- Sys.getenv(var, unset = "")
+    if (nzchar(path) && file.exists(path)) {
+      options <- viewerAddDemoDataset(
+        options,
+        normalizePath(path, mustWork = TRUE),
+        visium_vars[[var]],
+        point_size = 3,
+        point_opacity = 0.85
+      )
+    }
   }
   options
 }
