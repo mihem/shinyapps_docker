@@ -5,7 +5,7 @@ FROM mihem/shinyapps_3838:v18
 
 # CerebroNexus 8.5.14 or later (examples-only mode). pak installs only what
 # the base image lacks; zip writes the download.
-ARG CEREBRONEXUS=github::mihem/CerebroNexus@v8.5.14
+ARG CEREBRONEXUS=github::mihem/CerebroNexus@v8.6.3
 
 # The container runs read-only, so the Builder must find everything at start:
 # - The package leaves out the larger examples and downloads them on first
